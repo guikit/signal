@@ -646,8 +646,8 @@ void TestPartiallyClippedGpuScenesAboveBottomPanel() {
 
                 // 2. Click inside the BottomPanel TextArea to focus it and trigger cursor blinking (partial dirty rects in BottomPanel)
                 clipUi.OnMouseMove(codeAreaRect.Center());
-                clipUi.OnMouseDown(1);
-                clipUi.OnMouseUp(1);
+                clipUi.OnMouseDown(guikit::MouseButton::Left);
+                clipUi.OnMouseUp(guikit::MouseButton::Left);
                 for (keel::i32 step = 0; step < 6; ++step) {
                     clipUi.BeginFrame({1200.0f, 800.0f}, 1.0f);
                     renderClippedScene(2.0 + step * 0.55); // Toggles cursor blink every 0.53s
@@ -687,8 +687,8 @@ void TestPartiallyClippedGpuScenesAboveBottomPanel() {
 
                 // Blink cursor in BottomPanel while WaterfallView is partially clipped
                 clipUi.OnMouseMove(codeAreaRect.Center());
-                clipUi.OnMouseDown(1);
-                clipUi.OnMouseUp(1);
+                clipUi.OnMouseDown(guikit::MouseButton::Left);
+                clipUi.OnMouseUp(guikit::MouseButton::Left);
                 for (keel::i32 step = 0; step < 6; ++step) {
                     clipUi.BeginFrame({1200.0f, 800.0f}, 1.0f);
                     renderClippedScene(8.0 + step * 0.55);
