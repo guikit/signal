@@ -13,6 +13,9 @@ namespace guikit {
 
 namespace {
 
+using detail::Node;
+using detail::NodeType;
+
 struct SonarViewState {
     keel::u32 numBeams{0};
     keel::u32 numRangeBins{0};

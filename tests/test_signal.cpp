@@ -80,9 +80,9 @@ void TestSignalViewWidgetWorkflow() {
     auto renderFrame = [&]() {
         ui.BeginFrame({keel::as<keel::f32>(width), keel::as<keel::f32>(height)});
         if (auto box = guikit::Box(ui, {
+            .padding = Padding::All(8.0f),
             .width = SizeMode::Stretch,
-            .height = SizeMode::Stretch,
-            .padding = Padding::All(8.0f)
+            .height = SizeMode::Stretch
         })) {
             resp = guikit::signal::SignalView(ui, samples, {
                 .sampleRate = sampleRate,

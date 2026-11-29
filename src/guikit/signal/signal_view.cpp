@@ -19,6 +19,9 @@ namespace guikit {
 
 namespace {
 
+using detail::Node;
+using detail::NodeType;
+
 constexpr keel::f32 kMinLogFreqHz = 20.0f;
 
 struct PeakBucket {

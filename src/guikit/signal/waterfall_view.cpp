@@ -15,6 +15,9 @@ namespace guikit {
 
 namespace {
 
+using detail::Node;
+using detail::NodeType;
+
 struct WaterfallViewState {
     keel::u32 numBins{0};
     keel::u32 historyRows{0};
