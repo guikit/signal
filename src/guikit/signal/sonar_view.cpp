@@ -736,8 +736,8 @@ void main() {
                 );
                 const keel::u32 imgW = keel::max(64u, keel::round_u32(plotRect.w * resScale));
                 const keel::u32 imgH = keel::max(64u, keel::round_u32(plotRect.h * resScale));
-                keel::usize pixelCount = 0;
-                if (keel::checked_mul(keel::as<keel::usize>(imgW), keel::as<keel::usize>(imgH), pixelCount)) {
+                if (const auto pixelCountOpt = keel::checked_mul(keel::as<keel::usize>(imgW), keel::as<keel::usize>(imgH))) {
+                    const keel::usize pixelCount = *pixelCountOpt;
                     state.cachedImgW = imgW;
                     state.cachedImgH = imgH;
                     state.abgrPixels.resize(pixelCount, 0u);

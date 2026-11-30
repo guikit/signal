@@ -502,8 +502,8 @@ void main() {
                     const auto& lutAbgr = GetColormapLutAbgr(opts.colormap);
                     const keel::u32 fbW = keel::clamp(keel::as<keel::u32>(geom.wfRect.w * 0.5f), 64u, 320u);
                     const keel::u32 fbH = keel::clamp(keel::as<keel::u32>(geom.wfRect.h * 0.5f), 48u, 200u);
-                    keel::usize pixelCount = 0;
-                    if (keel::checked_mul(keel::as<keel::usize>(fbW), keel::as<keel::usize>(fbH), pixelCount)) {
+                    if (const auto pixelCountOpt = keel::checked_mul(keel::as<keel::usize>(fbW), keel::as<keel::usize>(fbH))) {
+                        const keel::usize pixelCount = *pixelCountOpt;
                         state.cpuFallbackPixels.resize(pixelCount, 0u);
                         const keel::f32 dbSpan = keel::max(1.0f, geom.dbCeil - geom.dbFloor);
                         const keel::f32 gamma = keel::max(0.25f, opts.gamma);

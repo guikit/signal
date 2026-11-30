@@ -344,14 +344,15 @@ struct SpectrogramCache {
     ) {
         const keel::u32 effFft = SanitizeFftSize(reqFftSize);
         const keel::u32 halfBins = effFft / 2 + 1;
-        keel::usize texPixels = 0;
-        keel::usize stftCount = 0;
-        if (!keel::checked_mul(keel::as<keel::usize>(kTexW), keel::as<keel::usize>(kTexH), texPixels) ||
-            !keel::checked_mul(keel::as<keel::usize>(kTexW), keel::as<keel::usize>(halfBins), stftCount)) {
+        const auto texPixelsOpt = keel::checked_mul(keel::as<keel::usize>(kTexW), keel::as<keel::usize>(kTexH));
+        const auto stftCountOpt = keel::checked_mul(keel::as<keel::usize>(kTexW), keel::as<keel::usize>(halfBins));
+        if (!texPixelsOpt || !stftCountOpt) {
             stftValid = false;
             pixelsValid = false;
             return;
         }
+        const keel::usize texPixels = *texPixelsOpt;
+        const keel::usize stftCount = *stftCountOpt;
         const keel::f32 safeFloor = keel::min(reqFloor, reqCeil - 6.0f);
         const keel::f32 safeCeil = reqCeil;
 
