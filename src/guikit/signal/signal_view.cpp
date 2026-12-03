@@ -1,5 +1,4 @@
 #include "guikit/signal/signal_view.hpp"
-#include <cstring>
 #include "guikit/backend/i_canvas.hpp"
 #include "guikit/context.hpp"
 #include "guikit/core/control.hpp"
