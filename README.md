@@ -2,6 +2,12 @@
 
 Real-time DSP, RF, and Sonar/Radar visualization widgets (`SignalView`, `SonarView`, `WaterfallView`) with hardware OpenGL / WebGL2 GLSL shader underlays and CPU fallbacks for **[GuiKit](https://github.com/guikit/guikit)**.
 
+## SAST Tools
+
+[![PVS-Studio](https://img.shields.io/badge/PVS--Studio-SAST%20Verified-01a8e5?style=for-the-badge)](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source)
+
+[PVS-Studio](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - static code analyzer for Enterprise (C, C++, C#, Go, and Java) and Web (JS and TS) development.
+
 | **Waveform + STFT Spectrogram (`SignalView`)** | **PPI 360° / Sector / B-Scan (`SonarView`)** |
 | :---: | :---: |
 | ![Signal View](docs/screenshots/signal_view.png) | ![Sonar Radar](docs/screenshots/sonar_radar.png) |
