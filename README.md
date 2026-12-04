@@ -8,6 +8,8 @@ Real-time DSP, RF, and Sonar/Radar visualization widgets (`SignalView`, `SonarVi
 
 [PVS-Studio](https://pvs-studio.com/pvs-studio/?utm_source=website&utm_medium=github&utm_campaign=open_source) - static code analyzer for Enterprise (C, C++, C#, Go, and Java) and Web (JS and TS) development.
 
+## Screenshots
+
 | **Waveform + STFT Spectrogram (`SignalView`)** | **PPI 360° / Sector / B-Scan (`SonarView`)** |
 | :---: | :---: |
 | ![Signal View](docs/screenshots/signal_view.png) | ![Sonar Radar](docs/screenshots/sonar_radar.png) |
