@@ -176,8 +176,6 @@ struct WaterfallGeometry {
     const keel::f32 availH = keel::max(40.0f, bounds.h - g.topHeaderH - g.bottomRulerH);
 
     if (opts.viewLayout == WaterfallLayout::SplitTraceAndWaterfall) {
-        g.hasTrace = true;
-        g.hasWaterfall = true;
         const keel::f32 ratio = keel::clamp(opts.topTraceHeightRatio, 0.18f, 0.55f);
         const keel::f32 traceH = keel::max(54.0f, keel::floor((availH - g.splitGap) * ratio));
         const keel::f32 wfH = keel::max(60.0f, availH - traceH - g.splitGap);
@@ -185,11 +183,9 @@ struct WaterfallGeometry {
         g.wfRect = Rect(plotX, availY + traceH + g.splitGap, plotW, wfH);
     } else if (opts.viewLayout == WaterfallLayout::WaterfallOnly) {
         g.hasTrace = false;
-        g.hasWaterfall = true;
         g.traceRect = Rect(plotX, availY, plotW, 0.0f);
         g.wfRect = Rect(plotX, availY, plotW, availH);
     } else {
-        g.hasTrace = true;
         g.hasWaterfall = false;
         g.traceRect = Rect(plotX, availY, plotW, availH);
         g.wfRect = Rect(plotX, availY + availH, plotW, 0.0f);
