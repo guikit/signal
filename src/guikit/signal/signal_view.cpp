@@ -162,19 +162,12 @@ struct WaveformPyramid {
 };
 
 [[nodiscard]] keel::u64 ComputeSignalFingerprint(keel::ArrayRef<keel::f32> samples, keel::f32 sampleRate) noexcept {
-    keel::u64 h = 14695981039346656037ULL;
-    auto mix = [&](keel::u64 v) noexcept {
-        h ^= v;
-        h *= 1099511628211ULL;
-    };
-    mix(samples.size());
-    mix(keel::bit_cast<keel::u32>(sampleRate));
-
+    keel::u64 h = keel::hash_args(samples.size(), sampleRate);
     if (!samples.empty()) {
         const keel::usize probes = keel::min<keel::usize>(64, samples.size());
         for (keel::usize i = 0; i < probes; ++i) {
             const keel::usize idx = (i * (samples.size() - 1)) / keel::max<keel::usize>(1, probes - 1);
-            mix(keel::bit_cast<keel::u32>(samples[idx]));
+            keel::hash_append(h, samples[idx]);
         }
     }
     return h;
@@ -1641,12 +1634,12 @@ SignalViewResponse SignalView::Run(
     node->text = "SignalView";
     node->SetPayload(payload);
 
-    keel::u64 markerFp = markerList.size();
+    keel::u64 markerFp = keel::hash_args(markerList.size());
     for (const auto& mk : markerList) {
-        markerFp = detail::HashArgs(markerFp, mk.timeSec, mk.label);
+        keel::hash_append(markerFp, mk.timeSec, mk.label);
     }
 
-    node->visualHash = detail::HashArgs(
+    node->visualHash = keel::hash_args(
         fp,
         keel::as<keel::u8>(opts.panelOrder),
         keel::as<keel::u8>(opts.amplitudeScale),
@@ -1731,12 +1724,12 @@ SignalViewResponse SignalView::Run(
         const auto& markers = o.markers ? *o.markers : s.markers;
         const keel::f32 effFloor = s.hasDbFloorOverride ? s.dbFloorOverride : o.dbFloor;
 
-        keel::u64 markerFp = markers.size();
+        keel::u64 markerFp = keel::hash_args(markers.size());
         for (const auto& mk : markers) {
-            markerFp = detail::HashArgs(markerFp, mk.timeSec, mk.label, mk.color.ToUint32());
+            keel::hash_append(markerFp, mk.timeSec, mk.label, mk.color);
         }
 
-        const keel::u64 staticKey = detail::HashArgs(
+        const keel::u64 staticKey = keel::hash_args(
             s.lastSignalFp,
             keel::round(box.x * 2.0f),
             keel::round(box.y * 2.0f),

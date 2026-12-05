@@ -667,7 +667,7 @@ void main() {
         return gpuDesc;
     };
 
-    const keel::u64 staticKey = detail::HashArgs(
+    const keel::u64 staticKey = keel::hash_args(
         keel::round(r.x * 2.0f),
         keel::round(r.y * 2.0f),
         keel::round(r.w * 2.0f),
@@ -1257,10 +1257,10 @@ SonarViewResponse SonarView::Run(
     // 1. Update Polar Persistence Buffer from `polarMatrix`
     const keel::f32 persist = keel::clamp(opts.persistence, 0.0f, 0.97f);
     if (polarMatrix.size() >= totalCells) {
-        keel::u64 inHash = detail::HashArgs(opts.sweepAngleDeg, keel::as<keel::u8>(opts.scanMode), persist);
+        keel::u64 inHash = keel::hash_args(opts.sweepAngleDeg, opts.scanMode, persist);
         const keel::usize step = keel::max<keel::usize>(1, totalCells / 64);
         for (keel::usize i = 0; i < totalCells; i += step) {
-            inHash = detail::HashArgs(inHash, polarMatrix[i]);
+            keel::hash_append(inHash, polarMatrix[i]);
         }
         if (inHash != state.lastInputHash || state.gridGeneration <= 1) {
             state.lastInputHash = inHash;
@@ -1414,14 +1414,14 @@ SonarViewResponse SonarView::Run(
 
     state.renderedTargets.clear();
     state.renderedTargets.reserve(opts.targets.size());
-    keel::u64 targetsFp = detail::HashArgs(opts.targets.size(), resp.hoveredTargetId);
+    keel::u64 targetsFp = keel::hash_args(opts.targets.size(), resp.hoveredTargetId);
     for (const auto& t : opts.targets) {
         state.renderedTargets.push_back(t.clone());
-        targetsFp = detail::HashArgs(
+        keel::hash_append(
             targetsFp,
             t.id,
             t.callsign,
-            keel::as<keel::u8>(t.classification),
+            t.classification,
             t.rangeMeters,
             t.bearingDeg,
             t.speedMetersPerSec,
@@ -1441,15 +1441,15 @@ SonarViewResponse SonarView::Run(
     node->text = "SonarView";
     node->SetPayload(payload);
 
-    keel::u64 gridFp = 0;
+    keel::u64 gridFp = keel::kFnv1aOffsetBasis;
     if (!state.persistentGrid.empty()) {
         const keel::usize stride = keel::max<keel::usize>(1, state.persistentGrid.size() / 64);
         for (keel::usize i = 0; i < state.persistentGrid.size(); i += stride) {
-            gridFp = detail::HashArgs(gridFp, state.persistentGrid[i]);
+            keel::hash_append(gridFp, state.persistentGrid[i]);
         }
     }
 
-    node->visualHash = detail::HashArgs(
+    node->visualHash = keel::hash_args(
         gridFp,
         targetsFp,
         keel::as<keel::u8>(opts.displayMode),

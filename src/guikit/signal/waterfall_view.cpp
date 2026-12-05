@@ -286,37 +286,27 @@ void DrawWaterfallViewNode(const Node* node, ICanvas& canvas, const UiTheme& the
     const Color labelTextCol{148, 163, 184, 225};
     const Color accentTextCol{56, 189, 248, 245};
 
-    const auto packFloat = [](keel::f32 v) noexcept -> keel::u64 {
-        return keel::as<keel::u64>(keel::bit_cast<keel::u32>(v));
-    };
-
-    keel::u64 staticKey = 14695981039346656037ULL;
-    auto mixKey = [&](keel::u64 v) noexcept {
-        staticKey ^= v;
-        staticKey *= 1099511628211ULL;
-    };
-    mixKey(packFloat(r.x));
-    mixKey(packFloat(r.y));
-    mixKey(packFloat(r.w));
-    mixKey(packFloat(r.h));
-    mixKey(packFloat(canvas.GetScale()));
-    mixKey(keel::as<keel::u64>(opts.mode));
-    mixKey(keel::as<keel::u64>(opts.viewLayout));
-    mixKey(keel::as<keel::u64>(opts.colormap));
-    mixKey(packFloat(geom.viewMinX));
-    mixKey(packFloat(geom.viewMaxX));
-    mixKey(packFloat(geom.dbFloor));
-    mixKey(packFloat(geom.dbCeil));
-    mixKey(packFloat(geom.historyDurationSec));
-    mixKey(packFloat(opts.topTraceHeightRatio));
-    mixKey(opts.invertTimeAxis ? 1ULL : 0ULL);
-    mixKey(opts.showColorbar ? 1ULL : 0ULL);
-    mixKey(opts.showGrid ? 1ULL : 0ULL);
-    mixKey(keel::as<keel::u64>(theme.mode));
-    mixKey(bgOuter.ToUint32());
-    mixKey(borderCol.ToUint32());
-    mixKey(packFloat(borderW));
-    mixKey(packFloat(radius));
+    const keel::u64 staticKey = keel::hash_args(
+        r,
+        canvas.GetScale(),
+        opts.mode,
+        opts.viewLayout,
+        opts.colormap,
+        geom.viewMinX,
+        geom.viewMaxX,
+        geom.dbFloor,
+        geom.dbCeil,
+        geom.historyDurationSec,
+        opts.topTraceHeightRatio,
+        opts.invertTimeAxis,
+        opts.showColorbar,
+        opts.showGrid,
+        theme.mode,
+        bgOuter,
+        borderCol,
+        borderW,
+        radius
+    );
 
     const keel::f32 domainSpan = keel::max(1e-5f, geom.domainMaxX - geom.domainMinX);
     const keel::f32 xMinNorm = keel::clamp((geom.viewMinX - geom.domainMinX) / domainSpan, 0.0f, 1.0f);
@@ -1295,14 +1285,14 @@ WaterfallViewResponse WaterfallView::Run(
 
     state.renderedTracks.clear();
     state.renderedTracks.reserve(opts.tracks.size());
-    keel::u64 tracksFp = detail::HashArgs(opts.tracks.size());
+    keel::u64 tracksFp = keel::hash_args(opts.tracks.size());
     for (const auto& trk : opts.tracks) {
         state.renderedTracks.push_back(trk.clone());
-        tracksFp = detail::HashArgs(
+        keel::hash_append(
             tracksFp,
             trk.id,
             trk.callsign,
-            keel::as<keel::u8>(trk.status),
+            trk.status,
             trk.currentX,
             trk.driftRatePerSec,
             trk.levelDb,
@@ -1314,41 +1304,31 @@ WaterfallViewResponse WaterfallView::Run(
     payload->resp = resp;
 
     // Compute visual hash for frame-to-frame damage tracking
-    const auto packF = [](keel::f32 v) noexcept -> keel::u64 {
-        return keel::as<keel::u64>(keel::bit_cast<keel::u32>(v));
-    };
-    keel::u64 h = 14695981039346656037ULL;
-    auto mix = [&](keel::u64 v) noexcept {
-        h ^= v;
-        h *= 1099511628211ULL;
-    };
-    mix(state.fullGeneration);
-    mix(state.sliceGeneration);
-    mix(tracksFp);
-    mix(keel::as<keel::u64>(opts.mode));
-    mix(keel::as<keel::u64>(opts.viewLayout));
-    mix(keel::as<keel::u64>(opts.colormap));
-    mix(packF(resp.visibleMinX));
-    mix(packF(resp.visibleMaxX));
-    mix(packF(opts.dbFloor));
-    mix(packF(opts.dbCeil));
-    mix(packF(opts.gainDb));
-    mix(packF(state.thresholdGateDb));
-    mix(packF(opts.gateSuppression));
-    mix(packF(opts.gamma));
-    mix(resp.cursorInside ? 1ULL : 0ULL);
+    keel::u64 h = keel::hash_args(
+        state.fullGeneration,
+        state.sliceGeneration,
+        tracksFp,
+        opts.mode,
+        opts.viewLayout,
+        opts.colormap,
+        resp.visibleMinX,
+        resp.visibleMaxX,
+        opts.dbFloor,
+        opts.dbCeil,
+        opts.gainDb,
+        state.thresholdGateDb,
+        opts.gateSuppression,
+        opts.gamma,
+        resp.cursorInside
+    );
     if (resp.cursorInside) {
-        mix(packF(resp.cursorX));
-        mix(packF(resp.cursorTimeAgoSec));
+        keel::hash_append(h, resp.cursorX, resp.cursorTimeAgoSec);
     }
-    mix(resp.hasSelectionBand ? 1ULL : 0ULL);
+    keel::hash_append(h, resp.hasSelectionBand);
     if (resp.hasSelectionBand) {
-        mix(packF(resp.selectionStartX));
-        mix(packF(resp.selectionEndX));
+        keel::hash_append(h, resp.selectionStartX, resp.selectionEndX);
     }
-    mix(keel::as<keel::u64>(resp.selectedTrackId + 2));
-    mix(keel::as<keel::u64>(resp.hoveredTrackId + 2));
-    mix(detail::HashArgs(opts.background, opts.border));
+    keel::hash_append(h, resp.selectedTrackId, resp.hoveredTrackId, opts.background, opts.border);
     node->visualHash = h;
 
     node->text = "WaterfallView";
