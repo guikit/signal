@@ -44,7 +44,7 @@ add_subdirectory(signal)
 target_link_libraries(my_app PRIVATE guikit::guikit guikit::signal)
 ```
 
-For the unified workspace and full interactive showcase (`guikit_demo`), see **[`guikit/bundle`](https://github.com/guikit/bundle)**.
+For the unified workspace and full **GuiKit Showroom** interactive showcase (`guikit_showroom`), see **[`guikit/bundle`](https://github.com/guikit/bundle)**.
 
 ## License
 
