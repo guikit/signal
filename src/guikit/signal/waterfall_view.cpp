@@ -3,6 +3,7 @@
 #include "guikit/context.hpp"
 #include "guikit/engine/control.hpp"
 #include "guikit/engine/node.hpp"
+#include "guikit/input/viewport_input.hpp"
 #include "guikit/graphics/colormap.hpp"
 #include "keel/algo.h"
 #include "keel/bits.h"
@@ -1086,33 +1087,46 @@ WaterfallViewResponse WaterfallView::Run(
     const bool inWf = ctrlHovered && geom.hasWaterfall && geom.wfRect.Contains(mousePos);
     const bool inPlot = inTrace || inWf;
 
-    if (inPlot) {
-        // 1. Mouse Wheel X-Axis Zoom centered on cursorX
-        const Vec2 wheel = ctx.GetMouseWheel();
-        if (keel::abs(wheel.y) > 0.01f) {
-            const keel::f32 cursorX = geom.ScreenToX(mousePos.x);
-            const keel::f32 domainSpan = keel::max(1e-3f, opts.maxX - opts.minX);
-            const keel::f32 curSpan = keel::max(1e-3f, state.viewMaxX - state.viewMinX);
-            const keel::f32 zoomFactor = (wheel.y > 0.0f) ? 0.80f : 1.25f;
-            const keel::f32 newSpan = keel::clamp(curSpan * zoomFactor, domainSpan / 32.0f, domainSpan);
-            const keel::f32 rel = (cursorX - state.viewMinX) / curSpan;
-            keel::f32 newMin = cursorX - rel * newSpan;
-            keel::f32 newMax = newMin + newSpan;
-            if (newMin < opts.minX) {
-                newMin = opts.minX;
-                newMax = newMin + newSpan;
-            }
-            if (newMax > opts.maxX) {
-                newMax = opts.maxX;
-                newMin = keel::max(opts.minX, newMax - newSpan);
-            }
-            state.viewMinX = newMin;
-            state.viewMaxX = newMax;
-            resp.changed = true;
-            ctx.ConsumeMouseWheel();
-            ctx.RequestRepaint(2);
+    if (!effDisabled) {
+        const Rect plotXRect = geom.hasWaterfall ? geom.wfRect : geom.traceRect;
+        const keel::f32 domainSpan = keel::max(1e-3f, opts.maxX - opts.minX);
+        const ZoomInputResult zr = InteractZoom(ctx, id, ctrlBounds, 1.0f, {
+            .minZoom = 0.01f,
+            .maxZoom = 100.0f,
+            .defaultZoom = 1.0f,
+            .step = 1.25f,
+            .mode = ZoomStepMode::Exponential,
+            .wheelRequiresPrimary = false,
+            .hovered = inPlot,
+            .focused = ctx.IsFocused(id)
+        });
+        if (zr.activePinch) {
+            state.draggingThreshold = false;
+            state.draggingPan = false;
+            state.draggingSelection = false;
         }
+        if (zr.resetTriggered) {
+            state.viewMinX = opts.minX;
+            state.viewMaxX = opts.maxX;
+            resp.changed = true;
+        } else if (zr.panChanged || zr.zoomChanged) {
+            if (ZoomPanInterval1D(
+                    state.viewMinX,
+                    state.viewMaxX,
+                    opts.minX,
+                    opts.maxX,
+                    domainSpan / 32.0f,
+                    plotXRect.x,
+                    plotXRect.w,
+                    zr.focalPos.x,
+                    zr.scaleRatio,
+                    zr.panDelta.x)) {
+                resp.changed = true;
+            }
+        }
+    }
 
+    if (inPlot) {
         // 2. Hit-test DOA / Emitter Tracks
         for (const auto& trk : opts.tracks) {
             const keel::f32 headX = geom.XToScreen(trk.currentX);
@@ -1160,6 +1174,9 @@ WaterfallViewResponse WaterfallView::Run(
     }
 
     if (ctx.IsMouseDown()) {
+        if (state.draggingThreshold || state.draggingPan || state.draggingSelection) {
+            ctx.ClaimTouchDrag();
+        }
         if (state.draggingThreshold && geom.hasTrace) {
             state.thresholdGateDb = keel::clamp(geom.TraceYToDb(mousePos.y), opts.dbFloor + 2.0f, opts.dbCeil - 2.0f);
             if (opts.thresholdGateDbPtr) {

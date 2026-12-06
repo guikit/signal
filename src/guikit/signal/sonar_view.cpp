@@ -3,6 +3,7 @@
 #include "guikit/context.hpp"
 #include "guikit/engine/control.hpp"
 #include "guikit/engine/node.hpp"
+#include "guikit/input/viewport_input.hpp"
 #include "guikit/graphics/colormap.hpp"
 #include "keel/bits.h"
 #include "keel/format.h"
@@ -1315,18 +1316,30 @@ SonarViewResponse SonarView::Run(
     const bool hovered = !isDisabled && ctx.IsRectHovered(id, activeRect);
     resp.hovered = hovered;
 
-    if (hovered && plotRect.Contains(mousePos)) {
-        const Vec2 wheel = ctx.GetMouseWheel();
-        if (keel::abs(wheel.y) > 0.01f) {
-            const keel::f32 factor = (wheel.y > 0.0f) ? 0.88f : 1.14f;
-            state.rangeZoom = keel::clamp(state.rangeZoom * factor, 0.2f, 1.0f);
+    if (!isDisabled) {
+        const ZoomInputResult zr = InteractZoom(ctx, id, plotRect, state.rangeZoom, {
+            .minZoom = 0.2f,
+            .maxZoom = 1.0f,
+            .defaultZoom = 1.0f,
+            .step = 1.14f,
+            .mode = ZoomStepMode::Exponential,
+            .wheelRequiresPrimary = false,
+            .invertScale = true,
+            .hovered = hovered && plotRect.Contains(mousePos),
+            .focused = ctx.IsFocused(id)
+        });
+        if (zr.activePinch) {
+            state.eblVrmDragging = false;
+        }
+        if (zr.zoomChanged) {
+            state.rangeZoom = zr.zoom;
             if (opts.viewRangeZoom) *opts.viewRangeZoom = state.rangeZoom;
             geom = SonarPlotGeometry::Compute(plotRect, opts, state.rangeZoom);
-            ctx.ConsumeMouseWheel();
-            ctx.RequestRepaint(2);
             resp.changed = true;
         }
+    }
 
+    if (hovered && plotRect.Contains(mousePos)) {
         keel::f32 curR = 0.0f;
         keel::f32 curBrg = 0.0f;
         if (geom.ScreenToPolar(mousePos, curR, curBrg)) {
@@ -1370,6 +1383,7 @@ SonarViewResponse SonarView::Run(
 
     if (state.eblVrmDragging) {
         if (ctx.IsMouseDown()) {
+            ctx.ClaimTouchDrag();
             keel::f32 curR = 0.0f;
             keel::f32 curBrg = 0.0f;
             if (geom.ScreenToPolar(mousePos, curR, curBrg)) {

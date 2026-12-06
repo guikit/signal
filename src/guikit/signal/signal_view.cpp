@@ -3,6 +3,7 @@
 #include "guikit/context.hpp"
 #include "guikit/engine/control.hpp"
 #include "guikit/engine/node.hpp"
+#include "guikit/input/viewport_input.hpp"
 #include "guikit/text/text_util.hpp"
 #include "guikit/graphics/colormap.hpp"
 #include "keel/algo.h"
@@ -1091,7 +1092,6 @@ SignalViewResponse SignalView::Run(
     const bool rightDown = false;
     const bool middleDown = false;
     const KeyModifiers mods = ctx.GetKeyModifiers();
-    const Vec2 wheel = ctx.GetMouseWheel();
 
     auto& markerList = opts.markers ? *opts.markers : st.markers;
 
@@ -1112,17 +1112,69 @@ SignalViewResponse SignalView::Run(
 
     // Interactive Input Processing
     if (!effectiveDisabled && prevBounds.w > 0.0f && prevBounds.h > 0.0f) {
-        const keel::f64 viewSpan = keel::max(1e-6, st.viewEndSec - st.viewStartSec);
+        keel::f64 viewSpan = keel::max(1e-6, st.viewEndSec - st.viewStartSec);
 
-        // 1. Mouse Wheel Zoom (Time, Amplitude Gain, Frequency Band, or Colorbar Dynamic Range)
-        if (baseRes.hovered && (keel::abs(wheel.y) > 0.001f || keel::abs(wheel.x) > 0.001f)) {
-            const keel::f32 zoomStep = (wheel.y > 0.0f) ? 0.80f : 1.25f;
+        // 0. Unified Horizontal Time Zoom & Pan (2-finger pinch/pan, plain wheel, and zoom shortcuts)
+        {
+            const keel::f32 plotX = geom.wavePlotRect.w > 0.0f ? geom.wavePlotRect.x : geom.specPlotRect.x;
+            const keel::f32 plotW = keel::max(1.0f, geom.wavePlotRect.w > 0.0f ? geom.wavePlotRect.w : geom.specPlotRect.w);
+            const bool timeWheelHover = baseRes.hovered && !mods.IsPrimary() &&
+                !geom.waveRulerRect.Contains(mouse) &&
+                !geom.specRulerRect.Contains(mouse) &&
+                !geom.colorbarRect.Contains(mouse) &&
+                (geom.wavePlotRect.Contains(mouse) || geom.specPlotRect.Contains(mouse) ||
+                 geom.timeRulerRect.Contains(mouse) || geom.overviewRect.Contains(mouse));
+
+            const ZoomInputResult zr = InteractZoom(ctx, id, prevBounds, 1.0f, {
+                .minZoom = 0.01f,
+                .maxZoom = 100.0f,
+                .defaultZoom = 1.0f,
+                .step = 1.25f,
+                .mode = ZoomStepMode::Exponential,
+                .wheelRequiresPrimary = false,
+                .hovered = timeWheelHover,
+                .focused = ctx.IsFocused(id)
+            });
+            if (zr.activePinch) {
+                st.dragMode = DragMode::None;
+                st.activeMarkerIdx = -1;
+            }
+            if (zr.resetTriggered) {
+                st.viewStartSec = 0.0;
+                st.viewEndSec = totalDurationSec;
+                st.viewMinFreqHz = absMinFreq;
+                st.viewMaxFreqHz = nyquistHz;
+                viewSpan = keel::max(1e-6, st.viewEndSec - st.viewStartSec);
+                res.changed = true;
+            } else if (zr.panChanged || zr.zoomChanged) {
+                if (ZoomPanInterval1D(
+                        st.viewStartSec,
+                        st.viewEndSec,
+                        0.0,
+                        totalDurationSec,
+                        minTimeSpan,
+                        plotX,
+                        plotW,
+                        zr.focalPos.x,
+                        zr.scaleRatio,
+                        zr.panDelta.x)) {
+                    viewSpan = keel::max(1e-6, st.viewEndSec - st.viewStartSec);
+                    res.changed = true;
+                }
+            }
+        }
+
+        // 1. Secondary Mouse Wheel Zoom (Amplitude Gain, Frequency Band, or Colorbar Dynamic Range)
+        const Vec2 remWheel = ctx.GetMouseWheel();
+        if (baseRes.hovered && (keel::abs(remWheel.y) > 0.001f || keel::abs(remWheel.x) > 0.001f)) {
+            const keel::f32 zoomStep = (remWheel.y > 0.0f) ? 0.80f : 1.25f;
 
             if (geom.waveRulerRect.Contains(mouse) || (geom.wavePlotRect.Contains(mouse) && mods.IsPrimary())) {
                 // Vertical waveform gain zoom
-                st.waveformGain = keel::clamp(st.waveformGain * (wheel.y > 0.0f ? 1.25f : 0.80f), 0.1f, 64.0f);
+                st.waveformGain = keel::clamp(st.waveformGain * (remWheel.y > 0.0f ? 1.25f : 0.80f), 0.1f, 64.0f);
                 if (opts.waveformGainBinding) *opts.waveformGainBinding = st.waveformGain;
                 res.changed = true;
+                ctx.ConsumeMouseWheel();
             } else if (geom.specRulerRect.Contains(mouse) || (geom.specPlotRect.Contains(mouse) && mods.IsPrimary())) {
                 // Vertical frequency band zoom anchored at cursor frequency
                 const keel::f32 normY = 1.0f - keel::clamp((mouse.y - geom.specPlotRect.y) / keel::max(1.0f, geom.specPlotRect.h), 0.0f, 1.0f);
@@ -1137,25 +1189,11 @@ SignalViewResponse SignalView::Run(
                 st.viewMinFreqHz = newF0;
                 st.viewMaxFreqHz = newF1;
                 res.changed = true;
+                ctx.ConsumeMouseWheel();
             } else if (geom.colorbarRect.Contains(mouse)) {
                 const keel::f32 curFloor = st.hasDbFloorOverride ? st.dbFloorOverride : opts.dbFloor;
-                st.dbFloorOverride = keel::clamp(curFloor + (wheel.y > 0.0f ? 4.0f : -4.0f), -130.0f, opts.dbCeil - 12.0f);
+                st.dbFloorOverride = keel::clamp(curFloor + (remWheel.y > 0.0f ? 4.0f : -4.0f), -130.0f, opts.dbCeil - 12.0f);
                 st.hasDbFloorOverride = true;
-                res.changed = true;
-            } else if (geom.wavePlotRect.Contains(mouse) || geom.specPlotRect.Contains(mouse) ||
-                       geom.timeRulerRect.Contains(mouse) || geom.overviewRect.Contains(mouse)) {
-                // Horizontal Time Zoom anchored at mouse X
-                const keel::f32 plotX = geom.wavePlotRect.w > 0.0f ? geom.wavePlotRect.x : geom.specPlotRect.x;
-                const keel::f32 plotW = keel::max(1.0f, geom.wavePlotRect.w > 0.0f ? geom.wavePlotRect.w : geom.specPlotRect.w);
-                const keel::f64 relX = keel::clamp(keel::as<keel::f64>((mouse.x - plotX) / plotW), 0.0, 1.0);
-                const keel::f64 anchorTime = st.viewStartSec + relX * viewSpan;
-                const keel::f64 newSpan = keel::clamp(viewSpan * keel::as<keel::f64>(zoomStep), minTimeSpan, totalDurationSec);
-                keel::f64 newT0 = anchorTime - relX * newSpan;
-                keel::f64 newT1 = newT0 + newSpan;
-                if (newT0 < 0.0) { newT0 = 0.0; newT1 = newSpan; }
-                if (newT1 > totalDurationSec) { newT1 = totalDurationSec; newT0 = keel::max(0.0, newT1 - newSpan); }
-                st.viewStartSec = newT0;
-                st.viewEndSec = newT1;
                 res.changed = true;
                 ctx.ConsumeMouseWheel();
             }
@@ -1356,6 +1394,7 @@ SignalViewResponse SignalView::Run(
                 st.dragMode = DragMode::None;
                 st.activeMarkerIdx = -1;
             } else {
+                ctx.ClaimTouchDrag();
                 const keel::f32 dx = mouse.x - st.dragStartMouse.x;
                 const keel::f32 dy = mouse.y - st.dragStartMouse.y;
                 const keel::f32 plotW = keel::max(1.0f, geom.wavePlotRect.w > 0.0f ? geom.wavePlotRect.w : geom.specPlotRect.w);
