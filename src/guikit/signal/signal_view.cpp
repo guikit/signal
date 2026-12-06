@@ -1118,12 +1118,12 @@ SignalViewResponse SignalView::Run(
         if (baseRes.hovered && (keel::abs(wheel.y) > 0.001f || keel::abs(wheel.x) > 0.001f)) {
             const keel::f32 zoomStep = (wheel.y > 0.0f) ? 0.80f : 1.25f;
 
-            if (geom.waveRulerRect.Contains(mouse) || (geom.wavePlotRect.Contains(mouse) && mods.ctrl)) {
+            if (geom.waveRulerRect.Contains(mouse) || (geom.wavePlotRect.Contains(mouse) && mods.IsPrimary())) {
                 // Vertical waveform gain zoom
                 st.waveformGain = keel::clamp(st.waveformGain * (wheel.y > 0.0f ? 1.25f : 0.80f), 0.1f, 64.0f);
                 if (opts.waveformGainBinding) *opts.waveformGainBinding = st.waveformGain;
                 res.changed = true;
-            } else if (geom.specRulerRect.Contains(mouse) || (geom.specPlotRect.Contains(mouse) && mods.ctrl)) {
+            } else if (geom.specRulerRect.Contains(mouse) || (geom.specPlotRect.Contains(mouse) && mods.IsPrimary())) {
                 // Vertical frequency band zoom anchored at cursor frequency
                 const keel::f32 normY = 1.0f - keel::clamp((mouse.y - geom.specPlotRect.y) / keel::max(1.0f, geom.specPlotRect.h), 0.0f, 1.0f);
                 const keel::f32 anchorFreq = NormalizedYToFreqHz(normY, st.viewMinFreqHz, st.viewMaxFreqHz, opts.frequencyScale);
