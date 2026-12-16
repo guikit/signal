@@ -427,7 +427,7 @@ void main() {
             if (geom.hasWaterfall && !state.ringBufferDb.empty()) {
                 canvas.PushClip(geom.wfRect);
                 const auto gpuDesc = buildGpuDesc();
-                (void)canvas.DrawGpuShaderPass(gpuDesc, false);
+                keel::discard(canvas.DrawGpuShaderPass(gpuDesc, false));
                 canvas.PopClip();
             }
             restoredBase = true;
