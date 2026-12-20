@@ -16,7 +16,7 @@ inline SignalViewResponse SignalView(
     Context& ui,
     keel::ArrayRef<keel::f32> samples,
     const SignalViewOptions& opts = {},
-    keel::SourceLocation loc = keel::SourceLocation::current()
+    keel::CallSite loc = keel::CallSite::current()
 ) {
     WidgetExecGuard guard(ui);
     return guikit::SignalView::Run(ui, samples, opts, loc);
@@ -27,7 +27,7 @@ inline SonarViewResponse SonarView(
     Context& ui,
     keel::ArrayRef<keel::f32> polarMatrix,
     const SonarViewOptions& opts = {},
-    keel::SourceLocation loc = keel::SourceLocation::current()
+    keel::CallSite loc = keel::CallSite::current()
 ) {
     WidgetExecGuard guard(ui);
     return guikit::SonarView::Run(ui, polarMatrix, opts, loc);
@@ -38,7 +38,7 @@ inline WaterfallViewResponse WaterfallView(
     Context& ui,
     keel::ArrayRef<keel::f32> latestSliceDb,
     const WaterfallViewOptions& opts = {},
-    keel::SourceLocation loc = keel::SourceLocation::current()
+    keel::CallSite loc = keel::CallSite::current()
 ) {
     WidgetExecGuard guard(ui);
     return guikit::WaterfallView::Run(ui, latestSliceDb, opts, loc);

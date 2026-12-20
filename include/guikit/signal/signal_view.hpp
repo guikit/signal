@@ -168,7 +168,7 @@ public:
         Context& ctx,
         keel::ArrayRef<keel::f32> samples,
         const SignalViewOptions& opts = {},
-        keel::SourceLocation loc = keel::SourceLocation::current()
+        keel::CallSite loc = keel::CallSite::current()
     );
 
     [[nodiscard]] static Vec2 Measure(

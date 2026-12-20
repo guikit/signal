@@ -991,7 +991,7 @@ SignalViewResponse SignalView::Run(
     Context& ctx,
     keel::ArrayRef<keel::f32> samples,
     const SignalViewOptions& opts,
-    keel::SourceLocation loc
+    keel::CallSite loc
 ) {
 
     const Id id = ctx.MakeChildId(loc);

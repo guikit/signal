@@ -1199,7 +1199,7 @@ SonarViewResponse SonarView::Run(
     Context& ctx,
     keel::ArrayRef<keel::f32> polarMatrix,
     const SonarViewOptions& opts,
-    keel::SourceLocation loc
+    keel::CallSite loc
 ) {
 
     const Id id = ctx.MakeChildId(loc);

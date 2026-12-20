@@ -949,7 +949,7 @@ WaterfallViewResponse WaterfallView::Run(
     Context& ctx,
     keel::ArrayRef<keel::f32> latestSliceDb,
     const WaterfallViewOptions& opts,
-    keel::SourceLocation loc
+    keel::CallSite loc
 ) {
 
     const Id id = ctx.MakeChildId(loc);
