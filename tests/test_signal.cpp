@@ -715,6 +715,229 @@ void TestPartiallyClippedGpuScenesAboveBottomPanel() {
     keel::println("  [PASS] TestPartiallyClippedGpuScenesAboveBottomPanel completed");
 }
 
+static void TestSignalViewGpuRetainedLayerAndIncrementalStft() {
+    using namespace guikit;
+
+    class MockGpuRetainedCanvas final : public NullCanvas, public IRetainedLayerCanvas {
+    public:
+        keel::u32 drawPixelsCount{0u};
+        keel::u32 bakeCount{0u};
+        keel::u32 drawCachedLayerCount{0u};
+        keel::u32 gpuPassCount{0u};
+        struct MockLayer {
+            keel::u64 hash{0u};
+            keel::u32 w{0u};
+            keel::u32 h{0u};
+        };
+        keel::HashMap<keel::u64, MockLayer> layers;
+
+        [[nodiscard]] IRetainedLayerCanvas* QueryRetainedLayerCanvas() noexcept override { return this; }
+        [[nodiscard]] const IRetainedLayerCanvas* QueryRetainedLayerCanvas() const noexcept override { return this; }
+
+        void SetGpuShadersEnabled(bool) noexcept override {}
+        [[nodiscard]] bool SupportsGpuShaders() const noexcept override { return true; }
+        [[nodiscard]] bool HasActiveGpuPasses() const noexcept override { return gpuPassCount > 0u; }
+        bool DrawGpuShaderPass(const GpuShaderPassDesc&, bool) override {
+            ++gpuPassCount;
+            return true;
+        }
+
+        [[nodiscard]] bool IsCachedLayerValid(keel::u64 k, keel::u64 h, Vec2 sz, keel::f32 scale) const noexcept override {
+            const auto* f = layers.get(k);
+            if (!f || f->hash != h) return false;
+            const keel::u32 pw = keel::max(1u, keel::round_u32(sz.x * scale));
+            const keel::u32 ph = keel::max(1u, keel::round_u32(sz.y * scale));
+            return f->w == pw && f->h == ph;
+        }
+        [[nodiscard]] bool IsCachedLayerValidScaled(keel::u64 k, keel::u64 h, keel::u32* outW, keel::u32* outH) const noexcept override {
+            const auto* f = layers.get(k);
+            if (!f || f->hash != h) return false;
+            if (outW) *outW = f->w;
+            if (outH) *outH = f->h;
+            return true;
+        }
+        [[nodiscard]] bool DrawCachedLayer(keel::u64 k, keel::u64 h, Rect dest) override {
+            if (!IsCachedLayerValid(k, h, {dest.w, dest.h}, GetScale())) return false;
+            ++drawCachedLayerCount;
+            return true;
+        }
+        [[nodiscard]] bool DrawCachedLayerScaled(keel::u64 k, keel::u64 h, Rect dest, keel::f32) override {
+            return DrawCachedLayer(k, h, dest);
+        }
+        bool BakeCachedLayer(keel::u64 k, keel::u64 h, Vec2 sz, const DrawList&) override {
+            ++bakeCount;
+            const keel::f32 s = GetScale() > 0.0f ? GetScale() : 1.0f;
+            layers.put(k, MockLayer{h, keel::max(1u, keel::round_u32(sz.x * s)), keel::max(1u, keel::round_u32(sz.y * s))});
+            return true;
+        }
+        void InvalidateCachedLayer(keel::u64 k) noexcept override {
+            layers.remove(k);
+        }
+
+        bool DrawPixels(PixelRef, Rect, keel::f32 = 0.0f, keel::u8 = 255) override {
+            ++drawPixelsCount;
+            return true;
+        }
+    };
+
+    const keel::f32 sr = 48000.0f;
+    const keel::usize nSamples = 96000u; // 2.0s
+    keel::Array<keel::f32> samples(nSamples);
+    for (keel::usize i = 0u; i < nSamples; ++i) {
+        const keel::f32 t = keel::as<keel::f32>(i) / sr;
+        samples[i] = 0.7f * keel::sin(keel::kTauF * (1000.0f + 2000.0f * t) * t);
+    }
+
+    MockGpuRetainedCanvas canvas;
+    Context ui;
+    ui.BindCanvas(&canvas);
+    keel::f64 playhead = 0.25;
+
+    auto renderOnce = [&](keel::f64 ph, Vec2 mousePos) {
+        playhead = ph;
+        ui.OnMouseMove(mousePos);
+        ui.BeginFrame({800.0f, 500.0f}, 1.0f);
+        SignalViewResponse resp = signal::SignalView(ui, samples, {
+            .sampleRate = sr,
+            .fftSize = 512u,
+            .playheadTimeSec = &playhead,
+            .width = SizeMode::Stretch,
+            .height = SizeMode::Stretch
+        });
+        ui.EndFrame(canvas);
+        return resp;
+    };
+
+    // Frame 1: bakes PASS A once, zero DrawPixels
+    keel::discard(renderOnce(0.25, {300.0f, 360.0f}));
+    CHECK(canvas.bakeCount == 1u);
+    CHECK(canvas.drawCachedLayerCount == 1u);
+    CHECK(canvas.drawPixelsCount == 0u);
+    CHECK(canvas.gpuPassCount == 1u);
+
+    // Frame 2: moving playhead and crosshair hits retained FBO layer without re-baking PASS A
+    keel::discard(renderOnce(0.85, {420.0f, 360.0f}));
+    CHECK(canvas.bakeCount == 1u);
+    CHECK(canvas.drawCachedLayerCount == 2u);
+    CHECK(canvas.drawPixelsCount == 0u);
+    CHECK(canvas.gpuPassCount == 2u);
+
+    // Incremental STFT column cache accuracy after 15% horizontal time pan
+    auto measurePannedDb = [&](keel::f64 t0, keel::f64 t1) -> keel::f32 {
+        Context pUi;
+        NullCanvas pCanvas;
+        pUi.BindCanvas(&pCanvas);
+        keel::f64 ph = t0;
+        auto runWin = [&](keel::f64 s0, keel::f64 s1) -> SignalViewResponse {
+            pUi.OnMouseMove({400.0f, 360.0f});
+            pUi.BeginFrame({800.0f, 500.0f}, 1.0f);
+            SignalViewResponse r = signal::SignalView(pUi, samples, {
+                .sampleRate = sr,
+                .fftSize = 512u,
+                .playheadTimeSec = &ph,
+                .requestViewStartSec = s0,
+                .requestViewEndSec = s1,
+                .width = SizeMode::Stretch,
+                .height = SizeMode::Stretch
+            });
+            pUi.EndFrame(pCanvas);
+            return r;
+        };
+        if (t0 > 0.05) {
+            keel::discard(runWin(0.0, t1 - t0));
+        }
+        return runWin(t0, t1).cursorSpectralDb;
+    };
+
+    const keel::f32 freshDb = measurePannedDb(0.15, 1.15);
+    const keel::f32 cachedDb = [&]() -> keel::f32 {
+        Context cUi;
+        NullCanvas cCanvas;
+        cUi.BindCanvas(&cCanvas);
+        keel::f64 ph = 0.0;
+        auto runWin = [&](keel::f64 s0, keel::f64 s1) -> SignalViewResponse {
+            cUi.OnMouseMove({400.0f, 360.0f});
+            cUi.BeginFrame({800.0f, 500.0f}, 1.0f);
+            SignalViewResponse r = signal::SignalView(cUi, samples, {
+                .sampleRate = sr,
+                .fftSize = 512u,
+                .playheadTimeSec = &ph,
+                .requestViewStartSec = s0,
+                .requestViewEndSec = s1,
+                .width = SizeMode::Stretch,
+                .height = SizeMode::Stretch
+            });
+            cUi.EndFrame(cCanvas);
+            return r;
+        };
+        keel::discard(runWin(0.0, 1.0));
+        return runWin(0.15, 1.15).cursorSpectralDb;
+    }();
+    CHECK(keel::abs(freshDb - cachedDb) <= 1.5f);
+
+    // 1. Moving mouse with showCrosshair == false must NOT change visualHash / cause damage repaint
+    {
+        MockGpuRetainedCanvas c2;
+        Context ui2;
+        ui2.BindCanvas(&c2);
+        keel::f64 ph2 = 0.25;
+        auto runNoCross = [&](Vec2 mp) {
+            ui2.OnMouseMove(mp);
+            ui2.BeginFrame({800.0f, 500.0f}, 1.0f);
+            keel::discard(signal::SignalView(ui2, samples, {
+                .sampleRate = sr,
+                .fftSize = 512u,
+                .showCrosshair = false,
+                .playheadTimeSec = &ph2,
+                .width = SizeMode::Stretch,
+                .height = SizeMode::Stretch
+            }));
+            ui2.EndFrame(c2);
+        };
+        runNoCross({300.0f, 360.0f});
+        runNoCross({300.0f, 360.0f}); // Settle initial hover / layout frame
+        const keel::u32 bakesAfter1 = c2.bakeCount;
+        const keel::u32 drawsAfter1 = c2.drawCachedLayerCount;
+        const keel::u32 gpuAfter1 = c2.gpuPassCount;
+        CHECK(bakesAfter1 == 1u && drawsAfter1 >= 1u);
+        runNoCross({450.0f, 360.0f});
+        CHECK(c2.bakeCount == bakesAfter1);
+        CHECK(c2.drawCachedLayerCount == drawsAfter1);
+        CHECK(c2.gpuPassCount == gpuAfter1);
+    }
+
+    // 2. Inside a scaled Zone (e.g. Showroom 125% Preview Zoom), SignalView bakes once and hits cache on Frame 2
+    {
+        MockGpuRetainedCanvas c3;
+        Context ui3;
+        ui3.BindCanvas(&c3);
+        keel::f64 ph3 = 0.25;
+        auto runZoomed = [&](keel::f64 ph) {
+            ph3 = ph;
+            ui3.BeginFrame({1000.0f, 625.0f}, 1.0f);
+            if (auto z = ui3.Zone({.scale = 1.25f})) {
+                keel::discard(signal::SignalView(ui3, samples, {
+                    .sampleRate = sr,
+                    .fftSize = 512u,
+                    .playheadTimeSec = &ph3,
+                    .width = SizeMode::Stretch,
+                    .height = SizeMode::Stretch
+                }));
+            }
+            ui3.EndFrame(c3);
+        };
+        runZoomed(0.25);
+        CHECK(c3.bakeCount == 1u);
+        CHECK(c3.drawCachedLayerCount == 1u);
+
+        runZoomed(0.65);
+        CHECK(c3.bakeCount == 1u);
+        CHECK(c3.drawCachedLayerCount == 2u);
+    }
+
+    keel::println("  [PASS] TestSignalViewGpuRetainedLayerAndIncrementalStft completed");
+}
+
 int main() {
     keel::println("[RUN] Testing GuiKit Signal module...");
     TestSignalViewWidgetWorkflow();
@@ -722,6 +945,7 @@ int main() {
     TestSonarAndSignalGpuShaderPipeline();
     TestWaterfallViewWidgetAndGpuRingBuffer();
     TestPartiallyClippedGpuScenesAboveBottomPanel();
+    TestSignalViewGpuRetainedLayerAndIncrementalStft();
     if (g_failures == 0) {
         keel::println("[PASS] All GuiKit Signal tests passed successfully!");
         return 0;

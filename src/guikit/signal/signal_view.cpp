@@ -6,6 +6,7 @@
 #include "guikit/input/viewport_input.hpp"
 #include "guikit/text/text_util.hpp"
 #include "guikit/graphics/colormap.hpp"
+#include "guikit/graphics/draw_list.hpp"
 #include "keel/algo.h"
 #include "keel/array.h"
 #include "keel/bits.h"
@@ -311,6 +312,15 @@ struct SpectrogramCache {
     keel::Array<keel::f32> dbGrid{}; // kTexW * kTexH (row 0 = top / maxFreq, row kTexH-1 = bottom / minFreq)
     bool pixelsValid{false};
 
+    // 512-slot power-of-two direct-mapped STFT column cache (reused across horizontal pans)
+    static constexpr keel::usize kColCacheSlots = 512u;
+    keel::u64 colCacheFp{0};
+    keel::u32 colCacheFft{0};
+    FftWindowType colCacheWin{FftWindowType::Hann};
+    keel::i64 colCacheHop{0};
+    keel::Array<keel::i64> colCacheCenterSample{};
+    keel::Array<keel::f32> colCacheBinsDb{};
+
     // Reusable scratch buffers
     keel::Array<keel::f32> winWeights{};
     keel::f32 winNorm{1.0f};
@@ -420,12 +430,39 @@ struct SpectrogramCache {
             const keel::i64 totalSamples = keel::as<keel::i64>(samples.size());
             const keel::i64 halfFft = keel::as<keel::i64>(effFft / 2);
             const keel::f32 winNormSq = winNorm * winNorm;
+            const keel::i64 hopSamples = keel::max<keel::i64>(
+                1,
+                keel::round_i64((spanSec / keel::as<keel::f64>(kTexW)) * keel::as<keel::f64>(sampleRate))
+            );
+            const keel::usize cacheBinsTotal = kColCacheSlots * keel::as<keel::usize>(halfBins);
+            if (colCacheFp != fp || colCacheFft != effFft || colCacheWin != reqWin ||
+                colCacheHop != hopSamples || colCacheCenterSample.size() != kColCacheSlots ||
+                colCacheBinsDb.size() != cacheBinsTotal) {
+                colCacheFp = fp;
+                colCacheFft = effFft;
+                colCacheWin = reqWin;
+                colCacheHop = hopSamples;
+                colCacheCenterSample.assign(kColCacheSlots, keel::Limits<keel::i64>::kMin);
+                colCacheBinsDb.resize(cacheBinsTotal);
+            }
 
             for (keel::u32 x = 0; x < kTexW; ++x) {
                 const keel::f64 colTimeSec = startSec + (keel::as<keel::f64>(x) + 0.5) / keel::as<keel::f64>(kTexW) * spanSec;
-                const keel::i64 centerSample = keel::round_i64(colTimeSec * keel::as<keel::f64>(sampleRate));
-                const keel::i64 frameStart = centerSample - halfFft;
+                const keel::i64 rawSample = keel::round_i64(colTimeSec * keel::as<keel::f64>(sampleRate));
+                const keel::i64 gridIdx = (hopSamples > 1)
+                    ? keel::round_i64(keel::as<keel::f64>(rawSample) / keel::as<keel::f64>(hopSamples))
+                    : rawSample;
+                const keel::i64 centerSample = gridIdx * hopSamples;
+                const keel::usize slot = keel::as<keel::usize>(keel::as<keel::u64>(gridIdx) & (kColCacheSlots - 1u));
 
+                keel::f32* colOut = stftBinsDb.data() + keel::as<keel::usize>(x) * halfBins;
+                keel::f32* slotData = colCacheBinsDb.data() + slot * halfBins;
+                if (colCacheCenterSample[slot] == centerSample) {
+                    keel::mem_copy(colOut, slotData, keel::as<keel::usize>(halfBins) * sizeof(keel::f32));
+                    continue;
+                }
+
+                const keel::i64 frameStart = centerSample - halfFft;
                 for (keel::u32 k = 0; k < effFft; ++k) {
                     const keel::i64 sIdx = frameStart + keel::as<keel::i64>(k);
                     const keel::f32 sVal = (sIdx >= 0 && sIdx < totalSamples) ? samples[keel::as<keel::usize>(sIdx)] : 0.0f;
@@ -435,11 +472,12 @@ struct SpectrogramCache {
 
                 Radix2Fft(re, im);
 
-                keel::f32* colOut = stftBinsDb.data() + keel::as<keel::usize>(x) * halfBins;
                 for (keel::u32 b = 0; b < halfBins; ++b) {
                     const keel::f32 magSq = (re[b] * re[b] + im[b] * im[b]) * winNormSq;
-                    colOut[b] = 10.0f * keel::log10(keel::max(1e-12f, magSq));
+                    slotData[b] = 10.0f * keel::log10(keel::max(1e-12f, magSq));
                 }
+                keel::mem_copy(colOut, slotData, keel::as<keel::usize>(halfBins) * sizeof(keel::f32));
+                colCacheCenterSample[slot] = centerSample;
             }
             stftValid = true;
         }
@@ -815,6 +853,10 @@ struct SignalViewInternalState {
         specCache.im = keel::Array<keel::f32>{};
         specCache.winWeights = keel::Array<keel::f32>{};
         specCache.cachedWinSize = 0;
+        specCache.colCacheCenterSample = keel::Array<keel::i64>{};
+        specCache.colCacheBinsDb = keel::Array<keel::f32>{};
+        specCache.colCacheFp = 0;
+        specCache.colCacheHop = 0;
 
         overviewCache.pixels = keel::Array<keel::u32>{};
         overviewCache.valid = false;
@@ -1678,6 +1720,11 @@ SignalViewResponse SignalView::Run(
         keel::hash_append(markerFp, mk.timeSec, mk.label);
     }
 
+    const bool splitterHovered = (st.dragMode == DragMode::Splitter) ||
+        (baseRes.hovered && geom.splitterRect.w > 0.0f && geom.splitterRect.h > 0.0f &&
+         geom.splitterRect.Inset(-2.0f).Contains(mouse));
+    const bool trackCrosshairPos = opts.showCrosshair && res.cursorInsidePlot;
+
     node->visualHash = keel::hash_args(
         fp,
         keel::as<keel::u8>(opts.panelOrder),
@@ -1710,8 +1757,9 @@ SignalViewResponse SignalView::Run(
         st.selection.lowFreqHz,
         st.selection.highFreqHz,
         markerFp,
-        res.cursorInsidePlot ? mouse.x : -1.0f,
-        res.cursorInsidePlot ? mouse.y : -1.0f,
+        splitterHovered,
+        trackCrosshairPos ? mouse.x : -1.0f,
+        trackCrosshairPos ? mouse.y : -1.0f,
         keel::as<keel::u8>(st.dragMode),
         activeSize,
         effectiveDisabled,
@@ -1878,84 +1926,87 @@ void main() {
             return gpuDesc;
         };
 
-        bool restoredFromCache = false;
-        if (s.baseLayerCache.valid && s.baseLayerCache.cacheKey == staticKey) {
-            if (c.RestoreRegion(box, {s.baseLayerCache.pixels, s.baseLayerCache.width, s.baseLayerCache.height})) {
-                restoredFromCache = true;
-                if (g.specPlotRect.w > 0.0f && g.specPlotRect.h > 2.0f && !s.specCache.dbGrid.empty()) {
-                    c.PushClip(g.specPlotRect);
-                    const auto gpuDesc = makeSpecGpuDesc();
-                    c.DrawGpuShaderPass(gpuDesc, false);
-                    c.PopClip();
-                }
-            }
-        }
-
-        if (!restoredFromCache) {
-            s.baseLayerCache.valid = false;
-            // =====================================================================
-            // PASS A: Render Static Base Layer (Overview, Rulers, Waveform, Spec Grid, Markers)
-            // =====================================================================
-            c.DrawRoundRect(box, rad, bgSurface, borderCol, borderW);
-            c.PushClip(box.Inset(keel::max(1.0f, borderW)));
+        auto drawStaticOverlay = [&](ICanvas& sink, Rect localBox, bool includeSpecShader) {
+            const SignalViewGeometry lg = ComputeSignalGeometry(localBox, o, s.splitRatio);
+            const bool isGpuSink = !sink.UsesCpuFramebuffer();
 
             // 1. Overview Minimap Bar (Static part)
-            if (o.showOverviewBar && g.overviewRect.w > 0.0f && g.overviewRect.h > 0.0f) {
-                c.DrawRect(Rect(box.x, g.overviewRect.y, box.w, g.overviewRect.h), rulerBg);
-                c.DrawTextBox("OVERVIEW", Rect(box.x + 6.0f * scale, g.overviewRect.y, keel::max(0.0f, g.overviewRect.x - box.x - 8.0f * scale), g.overviewRect.h),
-                              smallFs * 0.85f, textMuted, 0.0f, 0.5f);
+            if (o.showOverviewBar && lg.overviewRect.w > 0.0f && lg.overviewRect.h > 0.0f) {
+                sink.DrawRect(Rect(localBox.x, lg.overviewRect.y, localBox.w, lg.overviewRect.h), rulerBg);
+                sink.DrawTextBox("OVERVIEW", Rect(localBox.x + 6.0f * scale, lg.overviewRect.y, keel::max(0.0f, lg.overviewRect.x - localBox.x - 8.0f * scale), lg.overviewRect.h),
+                                 smallFs * 0.85f, textMuted, 0.0f, 0.5f);
 
-                const Rect ov = g.overviewRect;
-                const keel::u32 ovW = keel::max(1u, keel::round_u32(ov.w));
-                const keel::u32 ovH = keel::max(1u, keel::round_u32(ov.h));
-                s.overviewCache.EnsureValid(s.pyramid, s.lastSignalFp, ovW, ovH, isDark, th.palette.accent);
-                if (!s.overviewCache.pixels.empty()) {
-                    c.DrawPixels({s.overviewCache.pixels, s.overviewCache.width, s.overviewCache.height}, ov);
+                const Rect ov = lg.overviewRect;
+                const Color ovBgCol = isDark ? Color(8, 12, 20, 255) : Color(230, 236, 244, 255);
+                if (isGpuSink) {
+                    sink.DrawRect(ov, ovBgCol);
+                    if (!s.pyramid.overview256.empty()) {
+                        const Color barCol = BlendColorOverOpaque(ovBgCol, th.palette.accent.WithAlpha(165));
+                        const keel::usize bins = s.pyramid.overview256.size();
+                        const keel::u32 numCols = keel::clamp(keel::round_u32(ov.w), 1u, keel::as<keel::u32>(bins));
+                        const keel::f32 colW = ov.w / keel::as<keel::f32>(numCols);
+                        const keel::f32 midY = ov.y + ov.h * 0.5f;
+                        const keel::f32 halfH = ov.h * 0.44f;
+                        for (keel::u32 x = 0; x < numCols; ++x) {
+                            const keel::usize binIdx = keel::min(bins - 1u, (keel::as<keel::usize>(x) * bins) / numCols);
+                            const auto& pk = s.pyramid.overview256[binIdx];
+                            const keel::f32 y0 = midY - keel::clamp(pk.maxVal, -1.0f, 1.0f) * halfH;
+                            const keel::f32 y1 = keel::max(y0 + 1.0f, midY - keel::clamp(pk.minVal, -1.0f, 1.0f) * halfH);
+                            sink.DrawRect(Rect(ov.x + keel::as<keel::f32>(x) * colW, y0, keel::max(1.0f, colW), y1 - y0), barCol);
+                        }
+                    }
                 } else {
-                    c.DrawRect(ov, isDark ? Color(8, 12, 20, 255) : Color(230, 236, 244, 255));
+                    const keel::u32 ovW = keel::max(1u, keel::round_u32(ov.w));
+                    const keel::u32 ovH = keel::max(1u, keel::round_u32(ov.h));
+                    s.overviewCache.EnsureValid(s.pyramid, s.lastSignalFp, ovW, ovH, isDark, th.palette.accent);
+                    if (!s.overviewCache.pixels.empty()) {
+                        sink.DrawPixels({s.overviewCache.pixels, s.overviewCache.width, s.overviewCache.height}, ov);
+                    } else {
+                        sink.DrawRect(ov, ovBgCol);
+                    }
                 }
 
                 // Viewport lens [viewStartSec .. viewEndSec]
                 const keel::f32 lx0 = ov.x + keel::as<keel::f32>(s.viewStartSec / totalDur) * ov.w;
                 const keel::f32 lx1 = ov.x + keel::as<keel::f32>(s.viewEndSec / totalDur) * ov.w;
                 const Rect lensRect(lx0, ov.y + 1.0f, keel::max(4.0f, lx1 - lx0), ov.h - 2.0f);
-                c.DrawRoundRect(lensRect, 3.0f * scale,
-                                th.palette.accent.WithAlpha(38),
-                                th.palette.accent,
-                                1.5f);
-                c.DrawRect(Rect(lensRect.x, lensRect.y + 3.0f * scale, 2.5f * scale, keel::max(2.0f, lensRect.h - 6.0f * scale)), th.palette.accent);
-                c.DrawRect(Rect(lensRect.Right() - 2.5f * scale, lensRect.y + 3.0f * scale, 2.5f * scale, keel::max(2.0f, lensRect.h - 6.0f * scale)), th.palette.accent);
-                c.DrawLine({box.x, ov.Bottom()}, {box.Right(), ov.Bottom()}, borderCol, 1.0f);
+                sink.DrawRoundRect(lensRect, 3.0f * scale,
+                                   th.palette.accent.WithAlpha(38),
+                                   th.palette.accent,
+                                   1.5f);
+                sink.DrawRect(Rect(lensRect.x, lensRect.y + 3.0f * scale, 2.5f * scale, keel::max(2.0f, lensRect.h - 6.0f * scale)), th.palette.accent);
+                sink.DrawRect(Rect(lensRect.Right() - 2.5f * scale, lensRect.y + 3.0f * scale, 2.5f * scale, keel::max(2.0f, lensRect.h - 6.0f * scale)), th.palette.accent);
+                sink.DrawLine({localBox.x, ov.Bottom()}, {localBox.Right(), ov.Bottom()}, borderCol, 1.0f);
             }
 
             // 2. Compute Shared Adaptive Time Grid Ticks
-            const keel::f32 maxTimeTicks = keel::max(3.0f, keel::floor(g.timeRulerRect.w / (88.0f * scale)));
+            const keel::f32 maxTimeTicks = keel::max(3.0f, keel::floor(lg.timeRulerRect.w / (88.0f * scale)));
             const keel::f64 majorTimeStep = NiceTimeStep(viewSpan, maxTimeTicks);
             const keel::f64 minorTimeStep = majorTimeStep * 0.2;
             const keel::f64 firstMajorTime = keel::ceil(s.viewStartSec / majorTimeStep) * majorTimeStep;
             const keel::f64 firstMinorTime = keel::ceil(s.viewStartSec / minorTimeStep) * minorTimeStep;
 
             // 3. Time Ruler & Cue Markers
-            if (o.showTimeRuler && g.timeRulerRect.w > 0.0f && g.timeRulerRect.h > 0.0f) {
-                const Rect tr = g.timeRulerRect;
-                c.DrawRect(Rect(box.x, tr.y, box.w, tr.h), rulerBg);
-                c.DrawTextBox(o.amplitudeScale == AmplitudeScale::dBFS ? "dBFS / Hz" : "LIN / Hz",
-                              Rect(box.x + 6.0f * scale, tr.y, keel::max(0.0f, tr.x - box.x - 8.0f * scale), tr.h),
-                              smallFs * 0.85f, textMuted, 0.0f, 0.5f);
+            if (o.showTimeRuler && lg.timeRulerRect.w > 0.0f && lg.timeRulerRect.h > 0.0f) {
+                const Rect tr = lg.timeRulerRect;
+                sink.DrawRect(Rect(localBox.x, tr.y, localBox.w, tr.h), rulerBg);
+                sink.DrawTextBox(o.amplitudeScale == AmplitudeScale::dBFS ? "dBFS / Hz" : "LIN / Hz",
+                                 Rect(localBox.x + 6.0f * scale, tr.y, keel::max(0.0f, tr.x - localBox.x - 8.0f * scale), tr.h),
+                                 smallFs * 0.85f, textMuted, 0.0f, 0.5f);
 
                 for (keel::f64 t = firstMinorTime; t <= s.viewEndSec + 1e-9; t += minorTimeStep) {
                     const keel::f32 tx = tr.x + keel::as<keel::f32>((t - s.viewStartSec) / viewSpan) * tr.w;
                     if (tx >= tr.x && tx <= tr.Right()) {
-                        c.DrawLine({tx, tr.Bottom() - 4.0f * scale}, {tx, tr.Bottom()}, borderCol, 1.0f);
+                        sink.DrawLine({tx, tr.Bottom() - 4.0f * scale}, {tx, tr.Bottom()}, borderCol, 1.0f);
                     }
                 }
 
                 for (keel::f64 t = firstMajorTime; t <= s.viewEndSec + 1e-9; t += majorTimeStep) {
                     const keel::f32 tx = tr.x + keel::as<keel::f32>((t - s.viewStartSec) / viewSpan) * tr.w;
                     if (tx >= tr.x && tx <= tr.Right()) {
-                        c.DrawLine({tx, tr.Bottom() - 8.0f * scale}, {tx, tr.Bottom()}, textMuted, 1.0f);
+                        sink.DrawLine({tx, tr.Bottom() - 8.0f * scale}, {tx, tr.Bottom()}, textMuted, 1.0f);
                         const auto lbl = FormatTimeTick(t, viewSpan);
-                        c.DrawText(lbl, {tx + 3.0f * scale, tr.y + 3.0f * scale}, smallFs * 0.88f, textSec);
+                        sink.DrawText(lbl, {tx + 3.0f * scale, tr.y + 3.0f * scale}, smallFs * 0.88f, textSec);
                     }
                 }
 
@@ -1963,44 +2014,44 @@ void main() {
                     const auto& mk = markers[i];
                     if (mk.timeSec < s.viewStartSec || mk.timeSec > s.viewEndSec) continue;
                     const keel::f32 mx = tr.x + keel::as<keel::f32>((mk.timeSec - s.viewStartSec) / viewSpan) * tr.w;
-                    const keel::f32 flagW = keel::max(28.0f * scale, c.MeasureText(mk.label, smallFs * 0.82f).x + 8.0f * scale);
+                    const keel::f32 flagW = keel::max(28.0f * scale, sink.MeasureText(mk.label, smallFs * 0.82f).x + 8.0f * scale);
                     const keel::f32 flagH = 13.0f * scale;
                     const Rect flagRect(keel::min(mx, tr.Right() - flagW), tr.y + 1.0f, flagW, flagH);
-                    c.DrawRoundRect(flagRect, 2.5f * scale, mk.color);
-                    c.DrawTriangle({mx, tr.Bottom()}, {mx - 4.0f * scale, tr.Bottom() - 5.0f * scale}, {mx + 4.0f * scale, tr.Bottom() - 5.0f * scale}, mk.color);
-                    c.DrawTextBox(mk.label, flagRect, smallFs * 0.80f, Color(15, 23, 42, 255), 0.5f, 0.5f);
+                    sink.DrawRoundRect(flagRect, 2.5f * scale, mk.color);
+                    sink.DrawTriangle({mx, tr.Bottom()}, {mx - 4.0f * scale, tr.Bottom() - 5.0f * scale}, {mx + 4.0f * scale, tr.Bottom() - 5.0f * scale}, mk.color);
+                    sink.DrawTextBox(mk.label, flagRect, smallFs * 0.80f, Color(15, 23, 42, 255), 0.5f, 0.5f);
                 }
 
-                c.DrawLine({box.x, tr.Bottom()}, {box.Right(), tr.Bottom()}, borderCol, 1.0f);
+                sink.DrawLine({localBox.x, tr.Bottom()}, {localBox.Right(), tr.Bottom()}, borderCol, 1.0f);
             }
 
             // 4. Waveform Panel + Amplitude Ruler
-            if (g.wavePlotRect.w > 0.0f && g.wavePlotRect.h > 2.0f) {
-                const Rect wp = g.wavePlotRect;
-                const Rect wr = g.waveRulerRect;
+            if (lg.wavePlotRect.w > 0.0f && lg.wavePlotRect.h > 2.0f) {
+                const Rect wp = lg.wavePlotRect;
+                const Rect wr = lg.waveRulerRect;
 
                 if (wr.w > 0.0f) {
-                    c.DrawRect(wr, rulerBg);
+                    sink.DrawRect(wr, rulerBg);
                 }
 
-                c.PushClip(wp);
+                sink.PushClip(wp);
 
                 const keel::f64 samplesInView = viewSpan * keel::as<keel::f64>(sampleRate);
                 const keel::f64 samplesPerPixel = samplesInView / keel::as<keel::f64>(keel::max(1.0f, wp.w));
 
                 if (!p->samples.empty() && samplesPerPixel <= 0.35) {
-                    c.DrawRect(wp, isDark ? Color(10, 14, 23, 255) : Color(252, 253, 255, 255));
+                    sink.DrawRect(wp, isDark ? Color(10, 14, 23, 255) : Color(252, 253, 255, 255));
                     if (o.showGrid) {
                         for (keel::f64 t = firstMajorTime; t <= s.viewEndSec + 1e-9; t += majorTimeStep) {
                             const keel::f32 tx = wp.x + keel::as<keel::f32>((t - s.viewStartSec) / viewSpan) * wp.w;
-                            c.DrawLine({tx, wp.y}, {tx, wp.Bottom()}, gridCol, 1.0f);
+                            sink.DrawLine({tx, wp.y}, {tx, wp.Bottom()}, gridCol, 1.0f);
                         }
                     }
                     static constexpr keel::StaticArray<keel::f32, 5> kNormLevels = {0.9f, 0.5f, 0.0f, -0.5f, -0.9f};
                     for (keel::f32 lv : kNormLevels) {
                         const keel::f32 gy = wp.y + (0.5f - 0.5f * lv) * wp.h;
                         if (o.showGrid || lv == 0.0f) {
-                            c.DrawLine({wp.x, gy}, {wp.Right(), gy}, (lv == 0.0f) ? textMuted.WithAlpha(120) : subGridCol, 1.0f);
+                            sink.DrawLine({wp.x, gy}, {wp.Right(), gy}, (lv == 0.0f) ? textMuted.WithAlpha(120) : subGridCol, 1.0f);
                         }
                     }
 
@@ -2021,14 +2072,75 @@ void main() {
                         const keel::f32 sx = wp.x + keel::as<keel::f32>((tSec - s.viewStartSec) / viewSpan) * wp.w;
                         const keel::f32 sy = wp.y + AmplitudeToNormY(p->samples[keel::as<keel::usize>(idx)], s.waveformGain, o.amplitudeScale) * wp.h;
                         if (hasPrev) {
-                            c.DrawLine(prevPt, {sx, sy}, rmsCol, 1.5f);
+                            sink.DrawLine(prevPt, {sx, sy}, rmsCol, 1.5f);
                         }
                         if (samplesPerPixel <= 0.18) {
                             const keel::f32 dotR = 2.5f * scale;
-                            c.DrawRoundRect(Rect(sx - dotR, sy - dotR, dotR * 2.0f, dotR * 2.0f), dotR, peakCol);
+                            sink.DrawRoundRect(Rect(sx - dotR, sy - dotR, dotR * 2.0f, dotR * 2.0f), dotR, peakCol);
                         }
                         prevPt = {sx, sy};
                         hasPrev = true;
+                    }
+                } else if (isGpuSink) {
+                    const Color waveBgCol = isDark ? Color(10, 14, 23, 255) : Color(252, 253, 255, 255);
+                    sink.DrawRect(wp, waveBgCol);
+                    if (o.showGrid && majorTimeStep > 1e-9) {
+                        const Color gridOpaque = BlendColorOverOpaque(waveBgCol, gridCol);
+                        for (keel::f64 t = firstMajorTime; t <= s.viewEndSec + 1e-9; t += majorTimeStep) {
+                            const keel::f32 tx = wp.x + keel::as<keel::f32>((t - s.viewStartSec) / viewSpan) * wp.w;
+                            if (tx >= wp.x && tx <= wp.Right()) {
+                                sink.DrawRect(Rect(tx, wp.y, 1.0f, wp.h), gridOpaque);
+                            }
+                        }
+                    }
+                    static constexpr keel::StaticArray<keel::f32, 5> kNormLevels = {0.9f, 0.5f, 0.0f, -0.5f, -0.9f};
+                    const Color subGridOpaque = BlendColorOverOpaque(waveBgCol, subGridCol);
+                    const Color zeroLineOpaque = BlendColorOverOpaque(waveBgCol, textMuted.WithAlpha(120));
+                    for (keel::f32 lv : kNormLevels) {
+                        if (!o.showGrid && lv != 0.0f) continue;
+                        const keel::f32 gy = wp.y + (0.5f - 0.5f * lv) * wp.h;
+                        sink.DrawRect(Rect(wp.x, gy, wp.w, 1.0f), (lv == 0.0f) ? zeroLineOpaque : subGridOpaque);
+                    }
+                    if (!p->samples.empty()) {
+                        const Color peakCol = BlendColorOverOpaque(waveBgCol, isDark ? Color(56, 189, 248, 215) : Color(2, 132, 199, 220));
+                        const Color rmsCol  = isDark ? Color(14, 165, 233, 255) : Color(3, 105, 161, 255);
+                        const Color clipCol = Color(239, 68, 68, 255);
+                        const keel::u32 numCols = keel::clamp(keel::round_u32(wp.w), 1u, 2048u);
+                        const keel::f32 colW = wp.w / keel::as<keel::f32>(numCols);
+                        const keel::f32 clipTickH = keel::max(1.0f, 3.0f * scale);
+                        keel::f32 prevMidY = wp.y + wp.h * 0.5f;
+                        for (keel::u32 col = 0; col < numCols; ++col) {
+                            const keel::f64 t0 = s.viewStartSec + (keel::as<keel::f64>(col) / keel::as<keel::f64>(numCols)) * viewSpan;
+                            const keel::f64 t1 = s.viewStartSec + (keel::as<keel::f64>(col + 1u) / keel::as<keel::f64>(numCols)) * viewSpan;
+                            const keel::usize s0 = keel::as<keel::usize>(keel::clamp(t0 * sampleRate, 0.0, keel::as<keel::f64>(p->samples.size() - 1)));
+                            const keel::usize s1 = keel::as<keel::usize>(keel::clamp(keel::ceil(t1 * sampleRate), keel::as<keel::f64>(s0 + 1), keel::as<keel::f64>(p->samples.size())));
+                            const PeakBucket pk = s.pyramid.QueryRange(p->samples, s0, s1);
+                            const keel::f32 cx = wp.x + keel::as<keel::f32>(col) * colW;
+                            const keel::f32 cw = keel::max(1.0f, colW);
+                            keel::f32 yTop = wp.y + AmplitudeToNormY(pk.maxVal, s.waveformGain, o.amplitudeScale) * wp.h;
+                            keel::f32 yBot = wp.y + AmplitudeToNormY(pk.minVal, s.waveformGain, o.amplitudeScale) * wp.h;
+                            if (yBot < yTop + 1.0f) {
+                                const keel::f32 avgY = 0.5f * (yTop + yBot);
+                                yTop = keel::min(avgY, prevMidY);
+                                yBot = keel::max(avgY + 1.0f, prevMidY);
+                                prevMidY = avgY;
+                            } else {
+                                prevMidY = 0.5f * (yTop + yBot);
+                            }
+                            sink.DrawRect(Rect(cx, yTop, cw, keel::max(1.0f, yBot - yTop)), peakCol);
+                            if (o.showRms && pk.rmsVal > 1e-4f) {
+                                const keel::f32 rmsTop = wp.y + AmplitudeToNormY(pk.rmsVal, s.waveformGain, o.amplitudeScale) * wp.h;
+                                const keel::f32 rmsBot = wp.y + AmplitudeToNormY(-pk.rmsVal, s.waveformGain, o.amplitudeScale) * wp.h;
+                                if (rmsBot > rmsTop + 1.0f) {
+                                    sink.DrawRect(Rect(cx, rmsTop, cw, rmsBot - rmsTop), rmsCol);
+                                }
+                            }
+                            if (pk.maxVal >= 0.999f) {
+                                sink.DrawRect(Rect(cx, wp.y, cw, keel::min(clipTickH, wp.h)), clipCol);
+                            } else if (pk.minVal <= -0.999f) {
+                                sink.DrawRect(Rect(cx, wp.Bottom() - keel::min(clipTickH, wp.h), cw, keel::min(clipTickH, wp.h)), clipCol);
+                            }
+                        }
                     }
                 } else {
                     const keel::u32 wpW = keel::max(1u, keel::round_u32(wp.w));
@@ -2055,24 +2167,24 @@ void main() {
                         wpH
                     );
                     if (!s.waveCache.pixels.empty()) {
-                        c.DrawPixels({s.waveCache.pixels, s.waveCache.width, s.waveCache.height}, wp);
+                        sink.DrawPixels({s.waveCache.pixels, s.waveCache.width, s.waveCache.height}, wp);
                     }
                 }
 
                 for (const auto& mk : markers) {
                     if (mk.timeSec < s.viewStartSec || mk.timeSec > s.viewEndSec) continue;
                     const keel::f32 mx = wp.x + keel::as<keel::f32>((mk.timeSec - s.viewStartSec) / viewSpan) * wp.w;
-                    c.DrawLine({mx, wp.y}, {mx, wp.Bottom()}, mk.color.WithAlpha(160), 1.0f);
+                    sink.DrawLine({mx, wp.y}, {mx, wp.Bottom()}, mk.color.WithAlpha(160), 1.0f);
                 }
 
-                c.PopClip();
+                sink.PopClip();
 
                 if (o.showAmplitudeRuler && wr.w > 0.0f && wr.h > 24.0f) {
                     static constexpr keel::StaticArray<keel::f32, 5> kNormLevels = {1.0f, 0.5f, 0.0f, -0.5f, -1.0f};
-                    c.PushClip(wr);
+                    sink.PushClip(wr);
                     for (keel::f32 lv : kNormLevels) {
                         const keel::f32 gy = wr.y + (0.5f - 0.5f * lv) * wr.h;
-                        c.DrawLine({wr.Right() - 5.0f * scale, gy}, {wr.Right(), gy}, textMuted, 1.0f);
+                        sink.DrawLine({wr.Right() - 5.0f * scale, gy}, {wr.Right(), gy}, textMuted, 1.0f);
                         const keel::f32 effAmp = keel::abs(lv) / keel::max(0.01f, s.waveformGain);
                         char lbl[24]{};
                         keel::StringRef lblRef{};
@@ -2086,45 +2198,47 @@ void main() {
                         } else {
                             lblRef = keel::format_buf(lbl, "%+.2f", lv / keel::max(0.01f, s.waveformGain));
                         }
-                        c.DrawTextBox(lblRef, Rect(wr.x + 2.0f * scale, gy - 7.0f * scale, wr.w - 8.0f * scale, 14.0f * scale),
-                                      smallFs * 0.82f, textSec, 1.0f, 0.5f);
+                        sink.DrawTextBox(lblRef, Rect(wr.x + 2.0f * scale, gy - 7.0f * scale, wr.w - 8.0f * scale, 14.0f * scale),
+                                         smallFs * 0.82f, textSec, 1.0f, 0.5f);
                     }
-                    c.PopClip();
-                    c.DrawLine({wr.Right(), wr.y}, {wr.Right(), wr.Bottom()}, borderCol, 1.0f);
+                    sink.PopClip();
+                    sink.DrawLine({wr.Right(), wr.y}, {wr.Right(), wr.Bottom()}, borderCol, 1.0f);
                 }
             }
 
             // 5. Spectrogram Panel + Frequency Ruler + Colorbar
-            if (g.specPlotRect.w > 0.0f && g.specPlotRect.h > 2.0f) {
-                const Rect sp = g.specPlotRect;
-                const Rect sr = g.specRulerRect;
-                const Rect cb = g.colorbarRect;
+            if (lg.specPlotRect.w > 0.0f && lg.specPlotRect.h > 2.0f) {
+                const Rect sp = lg.specPlotRect;
+                const Rect sr = lg.specRulerRect;
+                const Rect cb = lg.colorbarRect;
 
                 if (sr.w > 0.0f) {
-                    c.DrawRect(sr, rulerBg);
+                    sink.DrawRect(sr, rulerBg);
                 }
                 if (cb.w > 0.0f) {
-                    c.DrawRect(cb, rulerBg);
+                    sink.DrawRect(cb, rulerBg);
                 }
 
-                c.PushClip(sp);
-                if (!s.specCache.dbGrid.empty()) {
-                    const auto gpuDesc = makeSpecGpuDesc();
-                    if (!c.DrawGpuShaderPass(gpuDesc, true)) {
-                        if (!s.specCache.pixels.empty()) {
-                            c.DrawPixels({s.specCache.pixels, SpectrogramCache::kTexW, SpectrogramCache::kTexH}, sp);
-                        } else {
-                            c.DrawRect(sp, Color(8, 6, 22, 255));
+                sink.PushClip(sp);
+                if (includeSpecShader) {
+                    if (!s.specCache.dbGrid.empty()) {
+                        const auto gpuDesc = makeSpecGpuDesc();
+                        if (!sink.DrawGpuShaderPass(gpuDesc, true)) {
+                            if (!s.specCache.pixels.empty()) {
+                                sink.DrawPixels({s.specCache.pixels, SpectrogramCache::kTexW, SpectrogramCache::kTexH}, sp);
+                            } else {
+                                sink.DrawRect(sp, Color(8, 6, 22, 255));
+                            }
                         }
+                    } else {
+                        sink.DrawRect(sp, Color(8, 6, 22, 255));
                     }
-                } else {
-                    c.DrawRect(sp, Color(8, 6, 22, 255));
                 }
 
                 if (o.showGrid) {
                     for (keel::f64 t = firstMajorTime; t <= s.viewEndSec + 1e-9; t += majorTimeStep) {
                         const keel::f32 tx = sp.x + keel::as<keel::f32>((t - s.viewStartSec) / viewSpan) * sp.w;
-                        c.DrawLine({tx, sp.y}, {tx, sp.Bottom()}, Color(255, 255, 255, 38), 1.0f);
+                        sink.DrawLine({tx, sp.y}, {tx, sp.Bottom()}, Color(255, 255, 255, 38), 1.0f);
                     }
                 }
 
@@ -2133,39 +2247,39 @@ void main() {
                     const keel::f32 normFromBottom = keel::as<keel::f32>(i) / keel::as<keel::f32>(numFreqTicks);
                     const keel::f32 gy = sp.Bottom() - normFromBottom * sp.h;
                     if (o.showGrid && i > 0 && i < numFreqTicks) {
-                        c.DrawLine({sp.x, gy}, {sp.Right(), gy}, Color(255, 255, 255, 38), 1.0f);
+                        sink.DrawLine({sp.x, gy}, {sp.Right(), gy}, Color(255, 255, 255, 38), 1.0f);
                     }
                 }
 
                 for (const auto& mk : markers) {
                     if (mk.timeSec < s.viewStartSec || mk.timeSec > s.viewEndSec) continue;
                     const keel::f32 mx = sp.x + keel::as<keel::f32>((mk.timeSec - s.viewStartSec) / viewSpan) * sp.w;
-                    c.DrawLine({mx, sp.y}, {mx, sp.Bottom()}, mk.color.WithAlpha(170), 1.0f);
+                    sink.DrawLine({mx, sp.y}, {mx, sp.Bottom()}, mk.color.WithAlpha(170), 1.0f);
                 }
 
-                c.PopClip();
+                sink.PopClip();
 
                 if (o.showFrequencyRuler && sr.w > 0.0f && sr.h > 24.0f) {
-                    c.PushClip(sr);
+                    sink.PushClip(sr);
                     for (keel::i32 i = 0; i <= numFreqTicks; ++i) {
                         const keel::f32 normFromBottom = keel::as<keel::f32>(i) / keel::as<keel::f32>(numFreqTicks);
                         const keel::f32 gy = keel::clamp(sr.Bottom() - normFromBottom * sr.h, sr.y + 6.0f * scale, sr.Bottom() - 6.0f * scale);
                         const keel::f32 freq = NormalizedYToFreqHz(normFromBottom, s.viewMinFreqHz, s.viewMaxFreqHz, o.frequencyScale);
-                        c.DrawLine({sr.Right() - 5.0f * scale, sr.Bottom() - normFromBottom * sr.h},
-                                   {sr.Right(), sr.Bottom() - normFromBottom * sr.h}, textMuted, 1.0f);
+                        sink.DrawLine({sr.Right() - 5.0f * scale, sr.Bottom() - normFromBottom * sr.h},
+                                      {sr.Right(), sr.Bottom() - normFromBottom * sr.h}, textMuted, 1.0f);
                         const auto lbl = FormatFreqTickHz(freq);
-                        c.DrawTextBox(lbl, Rect(sr.x + 2.0f * scale, gy - 7.0f * scale, sr.w - 8.0f * scale, 14.0f * scale),
-                                      smallFs * 0.80f, textSec, 1.0f, 0.5f);
+                        sink.DrawTextBox(lbl, Rect(sr.x + 2.0f * scale, gy - 7.0f * scale, sr.w - 8.0f * scale, 14.0f * scale),
+                                         smallFs * 0.80f, textSec, 1.0f, 0.5f);
                     }
-                    c.PopClip();
-                    c.DrawLine({sr.Right(), sr.y}, {sr.Right(), sr.Bottom()}, borderCol, 1.0f);
+                    sink.PopClip();
+                    sink.DrawLine({sr.Right(), sr.y}, {sr.Right(), sr.Bottom()}, borderCol, 1.0f);
                 }
 
                 if (o.showColorbar && cb.w > 0.0f && cb.h > 24.0f) {
-                    c.PushClip(cb);
-                    c.DrawLine({cb.x, cb.y}, {cb.x, cb.Bottom()}, borderCol, 1.0f);
+                    sink.PushClip(cb);
+                    sink.DrawLine({cb.x, cb.y}, {cb.x, cb.Bottom()}, borderCol, 1.0f);
                     const Rect barStrip(cb.x + 5.0f * scale, cb.y + 6.0f * scale, 8.0f * scale, keel::max(8.0f, cb.h - 12.0f * scale));
-                    DrawColormapBar(c, barStrip, o.colormap, true, false, 2.0f * scale, borderCol);
+                    DrawColormapBar(sink, barStrip, o.colormap, true, false, 2.0f * scale, borderCol);
 
                     const keel::i32 dbTicks = keel::max(2, keel::floor_i32(barStrip.h / (28.0f * scale)));
                     for (keel::i32 i = 0; i <= dbTicks; ++i) {
@@ -2174,35 +2288,92 @@ void main() {
                         const keel::f32 ty = keel::clamp(barStrip.y + frac * barStrip.h, cb.y + 6.0f * scale, cb.Bottom() - 6.0f * scale);
                         char lbl[16]{};
                         const keel::StringRef lblRef = keel::format_buf(lbl, "%.0f", dbVal);
-                        c.DrawTextBox(lblRef, Rect(barStrip.Right() + 2.0f * scale, ty - 6.0f * scale, cb.Right() - barStrip.Right() - 3.0f * scale, 12.0f * scale),
-                                      smallFs * 0.78f, textMuted, 0.0f, 0.5f);
+                        sink.DrawTextBox(lblRef, Rect(barStrip.Right() + 2.0f * scale, ty - 6.0f * scale, cb.Right() - barStrip.Right() - 3.0f * scale, 12.0f * scale),
+                                         smallFs * 0.78f, textMuted, 0.0f, 0.5f);
                     }
-                    c.PopClip();
+                    sink.PopClip();
                 }
             }
 
             // 6. Horizontal Splitter Bar (Static base state)
-            if (g.splitterRect.w > 0.0f && g.splitterRect.h > 0.0f) {
+            if (lg.splitterRect.w > 0.0f && lg.splitterRect.h > 0.0f) {
                 const Color splitBg = isDark ? Color(24, 34, 52, 255) : Color(218, 226, 236, 255);
-                c.DrawRect(g.splitterRect, splitBg);
-                c.DrawLine({g.splitterRect.x, g.splitterRect.y}, {g.splitterRect.Right(), g.splitterRect.y}, borderCol, 1.0f);
-                c.DrawLine({g.splitterRect.x, g.splitterRect.Bottom()}, {g.splitterRect.Right(), g.splitterRect.Bottom()}, borderCol, 1.0f);
+                sink.DrawRect(lg.splitterRect, splitBg);
+                sink.DrawLine({lg.splitterRect.x, lg.splitterRect.y}, {lg.splitterRect.Right(), lg.splitterRect.y}, borderCol, 1.0f);
+                sink.DrawLine({lg.splitterRect.x, lg.splitterRect.Bottom()}, {lg.splitterRect.Right(), lg.splitterRect.Bottom()}, borderCol, 1.0f);
                 const keel::f32 pillW = 36.0f * scale;
                 const keel::f32 pillH = 2.5f * scale;
                 const Rect pillRect(
-                    g.splitterRect.x + (g.splitterRect.w - pillW) * 0.5f,
-                    g.splitterRect.y + (g.splitterRect.h - pillH) * 0.5f,
+                    lg.splitterRect.x + (lg.splitterRect.w - pillW) * 0.5f,
+                    lg.splitterRect.y + (lg.splitterRect.h - pillH) * 0.5f,
                     pillW,
                     pillH
                 );
-                c.DrawRoundRect(pillRect, pillH * 0.5f, textMuted);
+                sink.DrawRoundRect(pillRect, pillH * 0.5f, textMuted);
+            }
+        };
+
+        auto* gpuLayer = (!c.UsesCpuFramebuffer()) ? c.QueryRetainedLayerCanvas() : nullptr;
+        if (gpuLayer != nullptr) {
+            c.DrawRoundRect(box, rad, bgSurface, Color::Transparent(), 0.0f);
+            c.PushClip(box.Inset(keel::max(1.0f, borderW)));
+            if (g.specPlotRect.w > 0.0f && g.specPlotRect.h > 2.0f) {
+                c.PushClip(g.specPlotRect);
+                if (!s.specCache.dbGrid.empty()) {
+                    const auto gpuDesc = makeSpecGpuDesc();
+                    if (!c.DrawGpuShaderPass(gpuDesc, false)) {
+                        c.DrawRect(g.specPlotRect, Color(8, 6, 22, 255));
+                    }
+                } else {
+                    c.DrawRect(g.specPlotRect, Color(8, 6, 22, 255));
+                }
+                c.PopClip();
             }
 
+            const keel::u64 layerKey = keel::hash_args(keel::StringRef("SignalView.PassA"), n->id.value);
+            bool layerDrawn = gpuLayer->DrawCachedLayer(layerKey, staticKey, box);
+            if (!layerDrawn) {
+                DrawList localList;
+                localList.Reset();
+                DrawListRecorder rec(localList, &c);
+                rec.Begin(keel::max(1u, keel::round_u32(box.w)), keel::max(1u, keel::round_u32(box.h)), c.GetScale());
+                drawStaticOverlay(rec, Rect(0.0f, 0.0f, box.w, box.h), /*includeSpecShader=*/false);
+                if (gpuLayer->BakeCachedLayer(layerKey, staticKey, {box.w, box.h}, localList)) {
+                    layerDrawn = gpuLayer->DrawCachedLayer(layerKey, staticKey, box);
+                }
+                if (!layerDrawn) {
+                    drawStaticOverlay(c, box, /*includeSpecShader=*/false);
+                }
+            }
             c.PopClip();
+            if (borderW > 0.0f && borderCol.a > 0u) {
+                c.DrawRoundRect(box, rad, Color::Transparent(), borderCol, borderW);
+            }
+        } else {
+            bool restoredFromCache = false;
+            if (s.baseLayerCache.valid && s.baseLayerCache.cacheKey == staticKey) {
+                if (c.RestoreRegion(box, {s.baseLayerCache.pixels, s.baseLayerCache.width, s.baseLayerCache.height})) {
+                    restoredFromCache = true;
+                    if (g.specPlotRect.w > 0.0f && g.specPlotRect.h > 2.0f && !s.specCache.dbGrid.empty()) {
+                        c.PushClip(g.specPlotRect);
+                        const auto gpuDesc = makeSpecGpuDesc();
+                        c.DrawGpuShaderPass(gpuDesc, false);
+                        c.PopClip();
+                    }
+                }
+            }
 
-            if (c.CaptureRegion(box, s.baseLayerCache.pixels, s.baseLayerCache.width, s.baseLayerCache.height)) {
-                s.baseLayerCache.cacheKey = staticKey;
-                s.baseLayerCache.valid = true;
+            if (!restoredFromCache) {
+                s.baseLayerCache.valid = false;
+                c.DrawRoundRect(box, rad, bgSurface, borderCol, borderW);
+                c.PushClip(box.Inset(keel::max(1.0f, borderW)));
+                drawStaticOverlay(c, box, /*includeSpecShader=*/true);
+                c.PopClip();
+
+                if (c.CaptureRegion(box, s.baseLayerCache.pixels, s.baseLayerCache.width, s.baseLayerCache.height)) {
+                    s.baseLayerCache.cacheKey = staticKey;
+                    s.baseLayerCache.valid = true;
+                }
             }
         }
 
