@@ -333,6 +333,10 @@ void TestSonarAndSignalGpuShaderPipeline() {
     CHECK(!ui.IsFullRepaint());
     CHECK(canvas.HasActiveGpuPasses());
     CHECK(canvas.GetGpuShaderPasses().size() == 2);
+    CHECK(canvas.GetGpuShaderPasses()[0].shader.shaderId == "guikit.sonar.v1");
+    CHECK(canvas.GetGpuShaderPasses()[0].shader.glslEs2.contains("gl_FragColor"));
+    CHECK(canvas.GetGpuShaderPasses()[1].shader.shaderId == "guikit.spectrogram.v1");
+    CHECK(canvas.GetGpuShaderPasses()[1].shader.glslEs2.contains("gl_FragColor"));
 
     // 3. Toggle GPU shaders OFF -> automatic CPU fallback with opaque background in plotRect
     canvas.SetGpuShadersEnabled(false);
@@ -389,6 +393,8 @@ void TestSonarAndSignalGpuShaderPipeline() {
                 SDL_UpdateTexture(tex, nullptr, pixels.data(), width * sizeof(keel::u32));
                 SDL_RenderClear(ren);
                 if (canvas.HasActiveGpuPasses()) {
+                    CHECK(canvas.GetGpuShaderPasses()[0].shader.shaderId == "guikit.sonar.v1");
+                    CHECK(canvas.GetGpuShaderPasses()[1].shader.shaderId == "guikit.spectrogram.v1");
                     gpuEngine.RenderUnderlays(canvas, width, height);
                 }
                 SDL_RenderTexture(ren, tex, nullptr, nullptr);
@@ -427,7 +433,12 @@ void TestSonarAndSignalGpuShaderPipeline() {
             }
             const keel::f64 avgCrosshairMs = totalCrosshairMs / keel::as<keel::f64>(kMoveFrames);
             keel::println("  [BENCH] SignalView mouse crosshair move CPU frame time: {:.3f} ms/frame", avgCrosshairMs);
-            CHECK(avgCrosshairMs < 5.0);
+#if defined(NDEBUG)
+            constexpr keel::f64 kMaxCrosshairMs = 5.0;
+#else
+            constexpr keel::f64 kMaxCrosshairMs = 15.0;
+#endif
+            CHECK(avgCrosshairMs < kMaxCrosshairMs);
 
             gpuEngine.Shutdown();
             SDL_DestroyTexture(tex);
