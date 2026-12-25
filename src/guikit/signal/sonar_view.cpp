@@ -1,10 +1,12 @@
 #include "guikit/signal/sonar_view.hpp"
+#include "guikit/signal/signal_simd.hpp"
 #include "guikit/backend/i_canvas.hpp"
 #include "guikit/context.hpp"
 #include "guikit/engine/control.hpp"
 #include "guikit/engine/node.hpp"
 #include "guikit/input/viewport_input.hpp"
 #include "guikit/graphics/colormap.hpp"
+#include "keel/algo.h"
 #include "keel/bits.h"
 #include "keel/format.h"
 #include "keel/math.h"
@@ -25,6 +27,10 @@ struct SonarViewState {
     keel::Array<SonarTarget> renderedTargets{};
     keel::u32 cachedImgW{0};
     keel::u32 cachedImgH{0};
+    keel::u64 polarGridKey{0};
+    keel::u64 cpuEchoRenderKey{0};
+    keel::Array<keel::f32> cachedNormRange{};
+    keel::Array<keel::f32> cachedBeamIdxF{};
     keel::u64 gridGeneration{1};
     keel::u64 lastInputHash{0};
 
@@ -44,6 +50,10 @@ struct SonarViewState {
 
     void TrimInactiveCaches() noexcept {
         abgrPixels = keel::Array<keel::u32>{};
+        cachedNormRange = keel::Array<keel::f32>{};
+        cachedBeamIdxF = keel::Array<keel::f32>{};
+        polarGridKey = 0;
+        cpuEchoRenderKey = 0;
         cachedImgW = 0;
         cachedImgH = 0;
         lastInputHash = 0;
@@ -747,24 +757,124 @@ void main() {
                     const keel::f32 stepX = plotRect.w / keel::as<keel::f32>(imgW);
                     const keel::f32 stepY = plotRect.h / keel::as<keel::f32>(imgH);
 
-                    for (keel::u32 py = 0; py < imgH; ++py) {
-                        keel::u32* rowPtr = state.abgrPixels.data() + keel::as<keel::usize>(py) * imgW;
-                        const keel::f32 sy = plotRect.y + (keel::as<keel::f32>(py) + 0.5f) * stepY;
-                        for (keel::u32 px = 0; px < imgW; ++px) {
-                            const keel::f32 sx = plotRect.x + (keel::as<keel::f32>(px) + 0.5f) * stepX;
-                            keel::f32 rMeters = 0.0f;
-                            keel::f32 brgDeg = 0.0f;
-                            if (geom.ScreenToPolar({sx, sy}, rMeters, brgDeg)) {
-                                const keel::f32 echo = SampleProcessedEcho(state, opts, rMeters, brgDeg);
-                                const keel::usize idx = keel::as<keel::usize>(keel::clamp(echo * 255.0f, 0.0f, 255.0f));
-                                rowPtr[px] = lutAbgr[idx];
-                            } else {
-                                rowPtr[px] = bgAbgr;
+                    const keel::u64 curPolarKey = keel::hash_args(
+                        imgW, imgH,
+                        keel::as<keel::u8>(geom.mode),
+                        geom.visibleMaxRange, geom.minRange,
+                        opts.maxRangeMeters, opts.minRangeMeters,
+                        geom.headingDeg, geom.sectorApertureDeg,
+                        opts.matrixStartBearingDeg, opts.matrixEndBearingDeg,
+                        state.numBeams
+                    );
+                    if (state.polarGridKey != curPolarKey ||
+                        state.cachedNormRange.size() != pixelCount ||
+                        state.cachedBeamIdxF.size() != pixelCount) {
+                        state.polarGridKey = curPolarKey;
+                        state.cachedNormRange.resize(pixelCount, -1.0f);
+                        state.cachedBeamIdxF.resize(pixelCount, 0.0f);
+                        const keel::f32 spanDeg = opts.matrixEndBearingDeg - opts.matrixStartBearingDeg;
+                        const bool fullCircle = keel::abs(spanDeg) >= 359.5f;
+                        const keel::f32 halfSpan = keel::max(1.0f, keel::abs(spanDeg) * 0.5f);
+                        const keel::f32 maxRangeSafe = keel::max(1.0f, opts.maxRangeMeters);
+                        const keel::f32 maxBeamF = (state.numBeams > 0u) ? keel::as<keel::f32>(state.numBeams - 1u) : 0.0f;
+                        for (keel::u32 py = 0; py < imgH; ++py) {
+                            const keel::usize rowOff = keel::as<keel::usize>(py) * imgW;
+                            const keel::f32 sy = plotRect.y + (keel::as<keel::f32>(py) + 0.5f) * stepY;
+                            for (keel::u32 px = 0; px < imgW; ++px) {
+                                const keel::f32 sx = plotRect.x + (keel::as<keel::f32>(px) + 0.5f) * stepX;
+                                keel::f32 rMeters = 0.0f;
+                                keel::f32 brgDeg = 0.0f;
+                                if (!geom.ScreenToPolar({sx, sy}, rMeters, brgDeg)) {
+                                    state.cachedNormRange[rowOff + px] = -1.0f;
+                                    continue;
+                                }
+                                if (rMeters < opts.minRangeMeters || rMeters > opts.maxRangeMeters) {
+                                    state.cachedNormRange[rowOff + px] = -1.0f;
+                                    continue;
+                                }
+                                keel::f32 beamNorm = 0.0f;
+                                if (fullCircle) {
+                                    beamNorm = NormalizeBearingDeg(brgDeg - opts.matrixStartBearingDeg) / 360.0f;
+                                } else {
+                                    const keel::f32 rel = SignedAngleDiffDeg(brgDeg, opts.headingDeg);
+                                    if (keel::abs(rel) > halfSpan) {
+                                        state.cachedNormRange[rowOff + px] = -1.0f;
+                                        continue;
+                                    }
+                                    beamNorm = (rel + halfSpan) / (2.0f * halfSpan);
+                                }
+                                state.cachedNormRange[rowOff + px] = keel::clamp(rMeters / maxRangeSafe, 0.0f, 1.0f);
+                                state.cachedBeamIdxF[rowOff + px] = keel::clamp(beamNorm, 0.0f, 1.0f) * maxBeamF;
                             }
                         }
                     }
 
-                    canvas.DrawPixels({state.abgrPixels, imgW, imgH}, plotRect);
+                    const keel::f32 gainLinear = keel::pow(10.0f, opts.gainDb / 28.0f);
+                    const keel::f32 thresh = keel::clamp(opts.clutterThreshold, 0.0f, 0.85f);
+                    const keel::u64 curEchoKey = keel::hash_args(
+                        curPolarKey, state.gridGeneration, keel::as<keel::u8>(opts.colormap),
+                        opts.gainDb, opts.tvgAmount, thresh, bgAbgr, state.numRangeBins
+                    );
+                    if (state.cpuEchoRenderKey != curEchoKey || state.abgrPixels.size() != pixelCount) {
+                        state.cpuEchoRenderKey = curEchoKey;
+#if defined(GUIKIT_SIGNAL_WITH_HIGHWAY) && GUIKIT_SIGNAL_WITH_HIGHWAY
+                        if (!state.persistentGrid.empty() && state.numBeams > 0u && state.numRangeBins > 0u) {
+                            guikit::signal::detail::RenderSonarEchoPixelsHwy(
+                                state.cachedNormRange.data(),
+                                state.cachedBeamIdxF.data(),
+                                pixelCount,
+                                state.persistentGrid.data(),
+                                state.numBeams,
+                                state.numRangeBins,
+                                opts.tvgAmount,
+                                gainLinear,
+                                thresh,
+                                lutAbgr.data(),
+                                bgAbgr,
+                                state.abgrPixels.data()
+                            );
+                        } else {
+                            keel::fill(keel::MutArrayRef<keel::u32>(state.abgrPixels.data(), pixelCount), bgAbgr);
+                        }
+#else
+                        if (!state.persistentGrid.empty() && state.numBeams > 0u && state.numRangeBins > 0u) {
+                            const keel::f32 invThreshSpan = 1.0f / keel::max(0.05f, 1.0f - thresh);
+                            const keel::f32 maxBinF = keel::as<keel::f32>(state.numRangeBins - 1u);
+                            for (keel::usize i = 0; i < pixelCount; ++i) {
+                                const keel::f32 rNorm = state.cachedNormRange[i];
+                                if (rNorm < 0.0f) {
+                                    state.abgrPixels[i] = bgAbgr;
+                                    continue;
+                                }
+                                const keel::f32 bFloat = state.cachedBeamIdxF[i];
+                                const keel::f32 rFloat = rNorm * maxBinF;
+                                const keel::u32 b0 = keel::as<keel::u32>(bFloat);
+                                const keel::u32 b1 = keel::min(state.numBeams - 1u, b0 + 1u);
+                                const keel::f32 fb = bFloat - keel::as<keel::f32>(b0);
+                                const keel::u32 r0 = keel::as<keel::u32>(rFloat);
+                                const keel::u32 r1 = keel::min(state.numRangeBins - 1u, r0 + 1u);
+                                const keel::f32 fr = rFloat - keel::as<keel::f32>(r0);
+                                const keel::f32 v00 = state.persistentGrid[b0 * state.numRangeBins + r0];
+                                const keel::f32 v01 = state.persistentGrid[b0 * state.numRangeBins + r1];
+                                const keel::f32 v10 = state.persistentGrid[b1 * state.numRangeBins + r0];
+                                const keel::f32 v11 = state.persistentGrid[b1 * state.numRangeBins + r1];
+                                const keel::f32 v0 = v00 + fr * (v01 - v00);
+                                const keel::f32 v1 = v10 + fr * (v11 - v10);
+                                const keel::f32 raw = v0 + fb * (v1 - v0);
+                                const keel::f32 tvgBoost = 1.0f + opts.tvgAmount * (1.35f * rNorm + 0.55f * keel::sqrt(rNorm));
+                                const keel::f32 val = raw * tvgBoost * gainLinear;
+                                const keel::f32 echo = (val <= thresh) ? 0.0f : keel::clamp((val - thresh) * invThreshSpan, 0.0f, 1.0f);
+                                const keel::usize idx = keel::as<keel::usize>(keel::clamp(echo * 255.0f, 0.0f, 255.0f));
+                                state.abgrPixels[i] = lutAbgr[idx];
+                            }
+                        } else {
+                            keel::fill(keel::MutArrayRef<keel::u32>(state.abgrPixels.data(), pixelCount), bgAbgr);
+                        }
+#endif
+                    }
+
+                    const keel::u64 sonarTexKey = keel::hash_args(keel::StringRef("SonarView.CpuEcho"), node->id.value);
+                    canvas.DrawCachedPixels(sonarTexKey, curEchoKey, {state.abgrPixels, imgW, imgH}, plotRect);
                 }
             }
         }

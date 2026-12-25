@@ -8,6 +8,7 @@ endif()
 
 option(GUIKIT_SIGNAL_BUILD_TESTS "Build GuiKit Signal unit tests" ${PROJECT_IS_TOP_LEVEL})
 option(GUIKIT_SIGNAL_INSTALL "Enable CMake install targets for guikit_signal" ${PROJECT_IS_TOP_LEVEL})
+option(GUIKIT_SIGNAL_WITH_HIGHWAY "Enable Google Highway multi-target SIMD in guikit_signal" ON)
 
 if (GUIKIT_SIGNAL_BUILD_TESTS)
     enable_testing()
@@ -21,24 +22,59 @@ if (NOT TARGET guikit::core)
     endif()
 endif()
 
-add_library(guikit_signal STATIC
+set(GUIKIT_SIGNAL_SOURCES
     src/guikit/signal/signal_view.cpp
     src/guikit/signal/sonar_view.cpp
     src/guikit/signal/waterfall_view.cpp
 )
+set(_SIGNAL_USE_HWY OFF)
+if (GUIKIT_SIGNAL_WITH_HIGHWAY AND TARGET hwy)
+    set(_SIGNAL_USE_HWY ON)
+elseif (GUIKIT_SIGNAL_WITH_HIGHWAY AND NOT KEEL_FREESTANDING AND NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
+    find_package(hwy QUIET CONFIG)
+    set(_hwy_imported_usable ON)
+    if (MSVC AND TARGET hwy::hwy)
+        get_target_property(_hwy_cfgs hwy::hwy IMPORTED_CONFIGURATIONS)
+        if ((CMAKE_CONFIGURATION_TYPES OR CMAKE_BUILD_TYPE STREQUAL "Debug") AND NOT "DEBUG" IN_LIST _hwy_cfgs)
+            set(_hwy_imported_usable OFF)
+        endif()
+    endif()
+    if (TARGET hwy::hwy AND _hwy_imported_usable AND NOT TARGET hwy)
+        add_library(hwy ALIAS hwy::hwy)
+    endif()
+    if (TARGET hwy)
+        set(_SIGNAL_USE_HWY ON)
+    endif()
+endif()
+if (_SIGNAL_USE_HWY)
+    list(APPEND GUIKIT_SIGNAL_SOURCES src/guikit/signal/signal_highway.cpp)
+endif()
+
+add_library(guikit_signal STATIC ${GUIKIT_SIGNAL_SOURCES})
 add_library(guikit::signal ALIAS guikit_signal)
 set_target_properties(guikit_signal PROPERTIES EXPORT_NAME signal)
 
 target_compile_features(guikit_signal PUBLIC cxx_std_20)
-target_include_directories(guikit_signal PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
+target_include_directories(guikit_signal
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_link_libraries(guikit_signal PUBLIC guikit::core)
+if (_SIGNAL_USE_HWY)
+    target_link_libraries(guikit_signal PRIVATE hwy)
+    target_compile_definitions(guikit_signal PRIVATE GUIKIT_SIGNAL_WITH_HIGHWAY=1)
+    if (MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties(src/guikit/signal/signal_highway.cpp PROPERTIES COMPILE_OPTIONS "/wd4127;/bigobj")
+    endif()
+endif()
 
 if (COMMAND guikit_enforce_guidelines)
     guikit_enforce_guidelines(guikit_signal
         HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        ALLOWED_ANGLE_PREFIXES "hwy/"
         STANDALONE_HEADERS ${GUIKIT_SIGNAL_BUILD_TESTS}
         TEST_NAME guikit_signal_header_purity_scan
     )

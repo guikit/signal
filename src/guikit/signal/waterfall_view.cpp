@@ -1,4 +1,5 @@
 #include "guikit/signal/waterfall_view.hpp"
+#include "guikit/signal/signal_simd.hpp"
 #include "guikit/backend/i_canvas.hpp"
 #include "guikit/context.hpp"
 #include "guikit/engine/control.hpp"
@@ -494,38 +495,63 @@ void main() {
                         const keel::f32 dbSpan = keel::max(1.0f, geom.dbCeil - geom.dbFloor);
                         const keel::f32 gamma = keel::max(0.25f, opts.gamma);
                         const keel::u32 bgPanelAbgr = PackAbgr(bgPanel);
-                        for (keel::u32 py = 0; py < fbH; ++py) {
-                            const keel::f32 v = keel::as<keel::f32>(py) / keel::as<keel::f32>(keel::max(1u, fbH - 1));
-                            const keel::f32 timeUv = opts.invertTimeAxis ? (1.0f - v) : v;
-                            const keel::u32 ageRow = keel::round_u32(timeUv * keel::as<keel::f32>(state.historyRows - 1));
-                            if (ageRow >= state.validRows) {
-                                keel::fill(
-                                    keel::MutArrayRef<keel::u32>(state.cpuFallbackPixels.data() + keel::as<keel::usize>(py) * fbW, fbW),
-                                    bgPanelAbgr
-                                );
-                                continue;
-                            }
-                            const keel::u32 ringRow = (state.headRow + state.historyRows - (ageRow % state.historyRows)) % state.historyRows;
-                            const keel::f32* rowPtr = state.ringBufferDb.data() + keel::as<keel::usize>(ringRow) * state.numBins;
-                            keel::u32* dstRow = state.cpuFallbackPixels.data() + keel::as<keel::usize>(py) * fbW;
-                            for (keel::u32 px = 0; px < fbW; ++px) {
-                                const keel::f32 u = xMinNorm + (keel::as<keel::f32>(px) / keel::as<keel::f32>(keel::max(1u, fbW - 1))) * (xMaxNorm - xMinNorm);
-                                const keel::u32 bin = keel::min(
-                                    state.numBins - 1,
-                                    keel::round_u32(u * keel::as<keel::f32>(state.numBins - 1))
-                                );
-                                const keel::f32 dbVal = rowPtr[bin] + opts.gainDb;
-                                keel::f32 norm = keel::clamp((dbVal - geom.dbFloor) / dbSpan, 0.0f, 1.0f);
-                                if (opts.gateSuppression > 0.001f && dbVal < state.thresholdGateDb) {
-                                    const keel::f32 soft = keel::clamp((dbVal - (state.thresholdGateDb - 10.0f)) / 10.0f, 0.0f, 1.0f);
-                                    norm *= (1.0f - opts.gateSuppression) + opts.gateSuppression * (soft * 0.25f);
+                        const keel::u64 curWfCpuKey = keel::hash_args(
+                            fbW, fbH, state.fullGeneration, state.sliceGeneration, state.headRow, state.validRows,
+                            keel::as<keel::u8>(opts.colormap), xMinNorm, xMaxNorm, opts.gainDb,
+                            geom.dbFloor, geom.dbCeil, state.thresholdGateDb, opts.gateSuppression,
+                            gamma, opts.invertTimeAxis, bgPanelAbgr
+                        );
+                        if (state.cpuFallbackKey != curWfCpuKey ||
+                            state.cpuFallbackW != fbW ||
+                            state.cpuFallbackH != fbH ||
+                            state.cpuFallbackPixels.size() != pixelCount) {
+                            state.cpuFallbackKey = curWfCpuKey;
+                            state.cpuFallbackW = fbW;
+                            state.cpuFallbackH = fbH;
+                            for (keel::u32 py = 0; py < fbH; ++py) {
+                                const keel::f32 v = keel::as<keel::f32>(py) / keel::as<keel::f32>(keel::max(1u, fbH - 1));
+                                const keel::f32 timeUv = opts.invertTimeAxis ? (1.0f - v) : v;
+                                const keel::u32 ageRow = keel::round_u32(timeUv * keel::as<keel::f32>(state.historyRows - 1));
+                                if (ageRow >= state.validRows) {
+                                    keel::fill(
+                                        keel::MutArrayRef<keel::u32>(state.cpuFallbackPixels.data() + keel::as<keel::usize>(py) * fbW, fbW),
+                                        bgPanelAbgr
+                                    );
+                                    continue;
                                 }
-                                norm = keel::pow(norm, gamma);
-                                const keel::usize lutIdx = keel::as<keel::usize>(keel::clamp(norm * 255.0f, 0.0f, 255.0f));
-                                dstRow[px] = lutAbgr[lutIdx];
+                                const keel::u32 ringRow = (state.headRow + state.historyRows - (ageRow % state.historyRows)) % state.historyRows;
+                                const keel::f32* rowPtr = state.ringBufferDb.data() + keel::as<keel::usize>(ringRow) * state.numBins;
+                                keel::u32* dstRow = state.cpuFallbackPixels.data() + keel::as<keel::usize>(py) * fbW;
+#if defined(GUIKIT_SIGNAL_WITH_HIGHWAY) && GUIKIT_SIGNAL_WITH_HIGHWAY
+                                guikit::signal::detail::RenderWaterfallRowHwy(
+                                    rowPtr, state.numBins, fbW,
+                                    xMinNorm, xMaxNorm - xMinNorm,
+                                    opts.gainDb, geom.dbFloor, 1.0f / dbSpan,
+                                    state.thresholdGateDb, opts.gateSuppression, gamma,
+                                    lutAbgr.data(), dstRow
+                                );
+#else
+                                for (keel::u32 px = 0; px < fbW; ++px) {
+                                    const keel::f32 u = xMinNorm + (keel::as<keel::f32>(px) / keel::as<keel::f32>(keel::max(1u, fbW - 1))) * (xMaxNorm - xMinNorm);
+                                    const keel::u32 bin = keel::min(
+                                        state.numBins - 1,
+                                        keel::round_u32(u * keel::as<keel::f32>(state.numBins - 1))
+                                    );
+                                    const keel::f32 dbVal = rowPtr[bin] + opts.gainDb;
+                                    keel::f32 norm = keel::clamp((dbVal - geom.dbFloor) / dbSpan, 0.0f, 1.0f);
+                                    if (opts.gateSuppression > 0.001f && dbVal < state.thresholdGateDb) {
+                                        const keel::f32 soft = keel::clamp((dbVal - (state.thresholdGateDb - 10.0f)) / 10.0f, 0.0f, 1.0f);
+                                        norm *= (1.0f - opts.gateSuppression) + opts.gateSuppression * (soft * 0.25f);
+                                    }
+                                    norm = keel::pow(norm, gamma);
+                                    const keel::usize lutIdx = keel::as<keel::usize>(keel::clamp(norm * 255.0f, 0.0f, 255.0f));
+                                    dstRow[px] = lutAbgr[lutIdx];
+                                }
+#endif
                             }
                         }
-                        canvas.DrawPixels({state.cpuFallbackPixels, fbW, fbH}, geom.wfRect);
+                        const keel::u64 wfTexKey = keel::hash_args(keel::StringRef("WaterfallView.CpuWf"), node->id.value);
+                        canvas.DrawCachedPixels(wfTexKey, curWfCpuKey, {state.cpuFallbackPixels, fbW, fbH}, geom.wfRect);
                     }
                 }
             }
