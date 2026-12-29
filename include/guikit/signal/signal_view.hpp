@@ -13,6 +13,7 @@
 #include "keel/core.h"
 #include "keel/optional.h"
 #include "keel/ref.h"
+#include "keel/sink.h"
 #include "keel/string.h"
 
 namespace guikit {
@@ -20,10 +21,24 @@ namespace guikit {
 class Context;
 class ICanvas;
 
+/// Display mode selecting which sub-panels of `SignalView` are rendered.
+enum class SignalDisplayMode : keel::u8 {
+    Split = 0,       ///< Synchronized Waveform and Spectrogram panels with draggable splitter
+    SpectrogramOnly, ///< Full-height Spectrogram heatmap panel
+    WaveformOnly     ///< Full-height Waveform envelope panel
+};
+
 /// Vertical arrangement order of the synchronized Waveform and Spectrogram panels.
 enum class SignalPanelOrder : keel::u8 {
     WaveformTop = 0,    ///< Waveform on top, Spectrogram on bottom
     SpectrogramTop      ///< Spectrogram on top, Waveform on bottom
+};
+
+/// Precomputed peak/RMS envelope bucket for full-file overview rendering on out-of-core streams.
+struct SignalOverviewBucket {
+    keel::f32 minVal{0.0f};
+    keel::f32 maxVal{0.0f};
+    keel::f32 rmsVal{0.0f};
 };
 
 /// Vertical scale mode for the Waveform amplitude ruler and plot.
@@ -86,13 +101,14 @@ struct SignalSelection {
 struct SignalViewOptions {
     // --- Signal & DSP Parameters ---
     keel::f32 sampleRate{48000.0f};
+    SignalDisplayMode displayMode{SignalDisplayMode::Split};
     SignalPanelOrder panelOrder{SignalPanelOrder::WaveformTop};
     keel::f32 splitRatio{0.46f};                        ///< Fraction of plot height assigned to top panel [0.0 .. 1.0]
     AmplitudeScale amplitudeScale{AmplitudeScale::dBFS};
     FrequencyScale frequencyScale{FrequencyScale::Linear};
     Colormap colormap{Colormap::Inferno};
     FftWindowType fftWindow{FftWindowType::Hann};
-    keel::u32 fftSize{512};                          ///< Radix-2 FFT size (256, 512, 1024, 2048)
+    keel::u32 fftSize{512};                          ///< Radix-2 FFT size (256, 512, 1024, 2048, 4096, 8192)
     keel::f32 dbFloor{-90.0f};                          ///< Spectrogram minimum power floor in dBFS
     keel::f32 dbCeil{0.0f};                             ///< Spectrogram ceiling in dBFS
     keel::f32 waveformGain{1.0f};                       ///< Default vertical amplitude zoom factor (1.0 = 0 dB)
@@ -108,19 +124,27 @@ struct SignalViewOptions {
     bool showCrosshair{true};                       ///< Synchronized crosshair & live cursor readout HUD
     bool allowSpectralSelection{true};              ///< Enable 2D [time x frequency] marquee box selection on spectrogram
     bool allowMarkerEditing{true};                  ///< Double-click time ruler to add/delete cue markers, drag to move
+    UiText channelLabel{};                          ///< Optional compact corner channel pill (e.g. "Ch 1 (L)")
 
     // --- Optional Two-Way External Bindings ---
-    keel::f32* splitRatioBinding{nullptr};              ///< Optional external float updated when user drags the splitter
-    keel::f32* waveformGainBinding{nullptr};            ///< Optional external float updated when user zooms amplitude ruler
-    keel::f64* playheadTimeSec{nullptr};               ///< Optional external playhead timestamp in seconds
-    SignalSelection* selection{nullptr};            ///< Optional external time/spectral selection state
-    keel::Array<SignalMarker>* markers{nullptr};    ///< Optional external cue markers array
+    keel::ValueSink<keel::f32> splitRatioBinding{};          ///< Optional external float updated when user drags the splitter
+    keel::ValueSink<keel::f32> waveformGainBinding{};        ///< Optional external float updated when user zooms amplitude ruler
+    keel::ValueSink<keel::f64> playheadTimeSec{};            ///< Optional external playhead timestamp in seconds
+    keel::ValueSink<SignalSelection> selection{};            ///< Optional external time/spectral selection state
+    keel::ListSink<SignalMarker> markers{};                  ///< Optional external cue markers list (`Array`, `SmallArray`, `FixedArray`)
+    keel::ValueSink<keel::f64> viewStartSecBinding{};        ///< Optional two-way visible time start binding for multi-channel lockstep
+    keel::ValueSink<keel::f64> viewEndSecBinding{};          ///< Optional two-way visible time end binding for multi-channel lockstep
+    keel::ValueSink<keel::f32> viewMinFreqHzBinding{};       ///< Optional two-way visible min frequency binding for multi-channel lockstep
+    keel::ValueSink<keel::f32> viewMaxFreqHzBinding{};       ///< Optional two-way visible max frequency binding for multi-channel lockstep
 
-    // --- Programmatic Camera / View Requests ---
+    // --- Programmatic Camera / View Requests & Out-of-Core Virtual Window ---
     keel::Optional<keel::f64> requestViewStartSec{keel::kNullOpt};
     keel::Optional<keel::f64> requestViewEndSec{keel::kNullOpt};
     keel::Optional<Vec2> requestFreqRangeHz{keel::kNullOpt};
     bool requestResetView{false};
+    keel::u64 totalSignalFrames{0};                 ///< Total frames in full recording (`0` = `samples.size()`)
+    keel::u64 sampleWindowOffsetFrames{0};          ///< Global frame index corresponding to `samples[0]`
+    keel::ArrayRef<SignalOverviewBucket> externalOverview{}; ///< Optional full-file overview envelope for out-of-core streams
 
     // --- Sizing & Styling ---
     AxisSize width{};                     ///< Horizontal sizing policy (`Auto` -> `Stretch`, `Fit`, or `Fixed(dp)`)

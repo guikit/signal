@@ -12,6 +12,7 @@
 #include "keel/core.h"
 #include "keel/optional.h"
 #include "keel/ref.h"
+#include "keel/sink.h"
 #include "keel/string.h"
 
 namespace guikit {
@@ -122,10 +123,10 @@ struct SonarViewOptions {
     keel::u32 rangeRingCount{5};                     ///< Number of concentric range divisions
 
     // --- Two-Way Interactive State Bindings ---
-    keel::i32* selectedTargetId{nullptr};                 ///< Optional external ID of currently selected/locked target (-1 = none)
-    keel::f32* eblBearingDeg{nullptr};                  ///< Optional external Electronic Bearing Line angle in degrees
-    keel::f32* vrmRangeMeters{nullptr};                 ///< Optional external Variable Range Marker distance in meters
-    keel::f32* viewRangeZoom{nullptr};                  ///< Optional external range zoom multiplier (0.25 .. 1.0, wheel-zoomable)
+    keel::ValueSink<keel::i32> selectedTargetId{};      ///< Optional external ID of currently selected/locked target (-1 = none)
+    keel::ValueSink<keel::f32> eblBearingDeg{};         ///< Optional external Electronic Bearing Line angle in degrees
+    keel::ValueSink<keel::f32> vrmRangeMeters{};        ///< Optional external Variable Range Marker distance in meters
+    keel::ValueSink<keel::f32> viewRangeZoom{};         ///< Optional external range zoom multiplier (0.25 .. 1.0, wheel-zoomable)
 
     // --- Programmatic View Requests ---
     bool requestResetView{false};

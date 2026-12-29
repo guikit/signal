@@ -1350,7 +1350,7 @@ SonarViewResponse SonarView::Run(
 
     if (opts.requestResetView) {
         state.rangeZoom = 1.0f;
-        if (opts.viewRangeZoom) *opts.viewRangeZoom = 1.0f;
+        opts.viewRangeZoom.set(1.0f);
     }
     if (opts.viewRangeZoom) {
         state.rangeZoom = keel::clamp(*opts.viewRangeZoom, 0.2f, 1.0f);
@@ -1443,7 +1443,7 @@ SonarViewResponse SonarView::Run(
         }
         if (zr.zoomChanged) {
             state.rangeZoom = zr.zoom;
-            if (opts.viewRangeZoom) *opts.viewRangeZoom = state.rangeZoom;
+            opts.viewRangeZoom.set(state.rangeZoom);
             geom = SonarPlotGeometry::Compute(plotRect, opts, state.rangeZoom);
             resp.changed = true;
         }
@@ -1480,7 +1480,7 @@ SonarViewResponse SonarView::Run(
         if (ctx.IsMouseClicked()) {
             if (resp.hoveredTargetId != -1) {
                 state.selectedTargetId = resp.hoveredTargetId;
-                if (opts.selectedTargetId) *opts.selectedTargetId = state.selectedTargetId;
+                opts.selectedTargetId.set(state.selectedTargetId);
                 resp.targetSelectionChanged = true;
                 resp.clicked = true;
                 resp.changed = true;
@@ -1499,8 +1499,8 @@ SonarViewResponse SonarView::Run(
             if (geom.ScreenToPolar(mousePos, curR, curBrg)) {
                 state.vrmRangeMeters = keel::clamp(curR, 5.0f, geom.visibleMaxRange);
                 state.eblBearingDeg = curBrg;
-                if (opts.vrmRangeMeters) *opts.vrmRangeMeters = state.vrmRangeMeters;
-                if (opts.eblBearingDeg) *opts.eblBearingDeg = state.eblBearingDeg;
+                opts.vrmRangeMeters.set(state.vrmRangeMeters);
+                opts.eblBearingDeg.set(state.eblBearingDeg);
                 resp.changed = true;
                 ctx.RequestRepaint(2);
             }

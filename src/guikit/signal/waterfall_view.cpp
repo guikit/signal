@@ -1086,7 +1086,7 @@ WaterfallViewResponse WaterfallView::Run(
         state.viewMaxX = keel::clamp(*opts.viewMaxX, state.viewMinX + 1e-3f, opts.maxX);
     }
     if (!state.draggingThreshold) {
-        state.thresholdGateDb = opts.thresholdGateDbPtr ? *opts.thresholdGateDbPtr : opts.thresholdGateDb;
+        state.thresholdGateDb = opts.thresholdGateDbBinding.value_or(opts.thresholdGateDb);
     }
     if (opts.harmonicFundamentalX && *opts.harmonicFundamentalX > 0.0f) {
         state.harmonicFundamentalX = *opts.harmonicFundamentalX;
@@ -1205,9 +1205,7 @@ WaterfallViewResponse WaterfallView::Run(
         }
         if (state.draggingThreshold && geom.hasTrace) {
             state.thresholdGateDb = keel::clamp(geom.TraceYToDb(mousePos.y), opts.dbFloor + 2.0f, opts.dbCeil - 2.0f);
-            if (opts.thresholdGateDbPtr) {
-                *opts.thresholdGateDbPtr = state.thresholdGateDb;
-            }
+            opts.thresholdGateDbBinding.set(state.thresholdGateDb);
             resp.changed = true;
             ctx.RequestRepaint(2);
         } else if (state.draggingPan) {
@@ -1243,9 +1241,7 @@ WaterfallViewResponse WaterfallView::Run(
                 state.hasSelectionBand = false;
                 if (opts.showHarmonicComb && state.dragAnchorX > 0.0f) {
                     state.harmonicFundamentalX = state.dragAnchorX;
-                    if (opts.harmonicFundamentalX) {
-                        *opts.harmonicFundamentalX = state.harmonicFundamentalX;
-                    }
+                    opts.harmonicFundamentalX.set(state.harmonicFundamentalX);
                 }
             }
         }
@@ -1255,11 +1251,11 @@ WaterfallViewResponse WaterfallView::Run(
     }
 
     // Write back two-way bindings
-    if (opts.viewMinX) *opts.viewMinX = state.viewMinX;
-    if (opts.viewMaxX) *opts.viewMaxX = state.viewMaxX;
-    if (opts.selectionStartX) *opts.selectionStartX = state.selectionStartX;
-    if (opts.selectionEndX) *opts.selectionEndX = state.selectionEndX;
-    if (opts.selectedTrackId) *opts.selectedTrackId = state.selectedTrackId;
+    opts.viewMinX.set(state.viewMinX);
+    opts.viewMaxX.set(state.viewMaxX);
+    opts.selectionStartX.set(state.selectionStartX);
+    opts.selectionEndX.set(state.selectionEndX);
+    opts.selectedTrackId.set(state.selectedTrackId);
 
     // Populate Telemetry Response
     resp.visibleMinX = state.viewMinX;

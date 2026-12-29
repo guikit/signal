@@ -12,6 +12,7 @@
 #include "keel/core.h"
 #include "keel/optional.h"
 #include "keel/ref.h"
+#include "keel/sink.h"
 #include "keel/string.h"
 
 namespace guikit {
@@ -117,13 +118,13 @@ struct WaterfallViewOptions {
     bool showGrid{true};                            ///< Render frequency/bearing and time graticule lines
 
     // --- Two-Way Interactive State Bindings ---
-    keel::i32* selectedTrackId{nullptr};                  ///< Optional external ID of selected track (-1 = none)
-    keel::f32* viewMinX{nullptr};                       ///< Optional external visible X start (wheel zoom / drag pan)
-    keel::f32* viewMaxX{nullptr};                       ///< Optional external visible X end (wheel zoom / drag pan)
-    keel::f32* selectionStartX{nullptr};                ///< Optional external band/sector selection start X
-    keel::f32* selectionEndX{nullptr};                  ///< Optional external band/sector selection end X
-    keel::f32* harmonicFundamentalX{nullptr};           ///< Optional external fundamental frequency f0 for harmonic comb
-    keel::f32* thresholdGateDbPtr{nullptr};             ///< Optional external two-way binding for interactive threshold gate
+    keel::ValueSink<keel::i32> selectedTrackId{};       ///< Optional external ID of selected track (-1 = none)
+    keel::ValueSink<keel::f32> viewMinX{};              ///< Optional external visible X start (wheel zoom / drag pan)
+    keel::ValueSink<keel::f32> viewMaxX{};              ///< Optional external visible X end (wheel zoom / drag pan)
+    keel::ValueSink<keel::f32> selectionStartX{};       ///< Optional external band/sector selection start X
+    keel::ValueSink<keel::f32> selectionEndX{};         ///< Optional external band/sector selection end X
+    keel::ValueSink<keel::f32> harmonicFundamentalX{};  ///< Optional external fundamental frequency f0 for harmonic comb
+    keel::ValueSink<keel::f32> thresholdGateDbBinding{};///< Optional external two-way binding for interactive threshold gate
 
     // --- Programmatic Actions ---
     bool requestResetZoom{false};

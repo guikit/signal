@@ -39,14 +39,29 @@ struct WaveformPyramid {
     keel::Array<PeakBucket> levels[kLevelCount]{};
     keel::Array<PeakBucket> overview256{};
 
-    void Build(keel::ArrayRef<keel::f32> samples, keel::u64 fp) {
+    void Build(
+        keel::ArrayRef<keel::f32> samples,
+        keel::u64 fp,
+        keel::ArrayRef<SignalOverviewBucket> extOverview = {}
+    ) {
         fingerprint = fp;
         sampleCount = samples.size();
         for (auto& lvl : levels) {
             lvl.clear();
         }
         overview256.clear();
+        if (samples.empty() && extOverview.empty()) {
+            return;
+        }
         if (samples.empty()) {
+            overview256.resize(extOverview.size());
+            for (keel::usize b = 0; b < extOverview.size(); ++b) {
+                overview256[b] = PeakBucket{
+                    .minVal = extOverview[b].minVal,
+                    .maxVal = extOverview[b].maxVal,
+                    .rmsVal = extOverview[b].rmsVal
+                };
+            }
             return;
         }
 
@@ -99,14 +114,74 @@ struct WaveformPyramid {
             }
         }
 
-        // Precompute 256-bin overview envelope for the top minimap navigator
-        constexpr keel::usize kOverviewBins = 256;
-        overview256.resize(kOverviewBins);
-        for (keel::usize b = 0; b < kOverviewBins; ++b) {
-            const keel::usize s0 = (b * sampleCount) / kOverviewBins;
-            const keel::usize s1 = keel::max(s0 + 1, ((b + 1) * sampleCount) / kOverviewBins);
-            overview256[b] = QueryRange(samples, s0, keel::min(sampleCount, s1));
+        // Precompute 256-bin overview envelope for the top minimap navigator (or adopt external full-file overview)
+        if (!extOverview.empty()) {
+            overview256.resize(extOverview.size());
+            for (keel::usize b = 0; b < extOverview.size(); ++b) {
+                overview256[b] = PeakBucket{
+                    .minVal = extOverview[b].minVal,
+                    .maxVal = extOverview[b].maxVal,
+                    .rmsVal = extOverview[b].rmsVal
+                };
+            }
+        } else {
+            constexpr keel::usize kOverviewBins = 256;
+            overview256.resize(kOverviewBins);
+            for (keel::usize b = 0; b < kOverviewBins; ++b) {
+                const keel::usize s0 = (b * sampleCount) / kOverviewBins;
+                const keel::usize s1 = keel::max(s0 + 1, ((b + 1) * sampleCount) / kOverviewBins);
+                overview256[b] = QueryRange(samples, s0, keel::min(sampleCount, s1));
+            }
         }
+    }
+
+    [[nodiscard]] PeakBucket QueryGlobalRange(
+        keel::ArrayRef<keel::f32> samples,
+        keel::u64 winOffsetFrames,
+        keel::u64 totalFrames,
+        keel::u64 g0,
+        keel::u64 g1
+    ) const noexcept {
+        if (g1 <= g0) {
+            g1 = g0 + 1u;
+        }
+        const keel::u64 winEnd = winOffsetFrames + keel::as<keel::u64>(samples.size());
+        if (!samples.empty() && g0 >= winOffsetFrames && g1 <= winEnd) {
+            return QueryRange(
+                samples,
+                keel::as<keel::usize>(g0 - winOffsetFrames),
+                keel::as<keel::usize>(g1 - winOffsetFrames)
+            );
+        }
+        if (!overview256.empty() && totalFrames > 0u) {
+            const keel::usize bins = overview256.size();
+            const keel::usize b0 = keel::min(bins - 1u, keel::as<keel::usize>((g0 * bins) / totalFrames));
+            const keel::usize b1 = keel::min(bins, keel::max(b0 + 1u, keel::as<keel::usize>((g1 * bins + totalFrames - 1u) / totalFrames)));
+            keel::f32 mn = overview256[b0].minVal;
+            keel::f32 mx = overview256[b0].maxVal;
+            keel::f64 sumSq = 0.0;
+            for (keel::usize b = b0; b < b1; ++b) {
+                if (overview256[b].minVal < mn) mn = overview256[b].minVal;
+                if (overview256[b].maxVal > mx) mx = overview256[b].maxVal;
+                sumSq += keel::as<keel::f64>(overview256[b].rmsVal) * keel::as<keel::f64>(overview256[b].rmsVal);
+            }
+            const keel::f32 cnt = keel::as<keel::f32>(b1 - b0);
+            return PeakBucket{
+                .minVal = mn,
+                .maxVal = mx,
+                .rmsVal = keel::as<keel::f32>(keel::sqrt(sumSq / keel::max(1.0f, cnt)))
+            };
+        }
+        if (!samples.empty() && g1 > winOffsetFrames && g0 < winEnd) {
+            const keel::u64 c0 = keel::max(g0, winOffsetFrames);
+            const keel::u64 c1 = keel::min(g1, winEnd);
+            return QueryRange(
+                samples,
+                keel::as<keel::usize>(c0 - winOffsetFrames),
+                keel::as<keel::usize>(c1 - winOffsetFrames)
+            );
+        }
+        return {};
     }
 
     [[nodiscard]] PeakBucket QueryRange(keel::ArrayRef<keel::f32> samples, keel::usize s0, keel::usize s1) const noexcept {
@@ -163,14 +238,23 @@ struct WaveformPyramid {
     }
 };
 
-[[nodiscard]] keel::u64 ComputeSignalFingerprint(keel::ArrayRef<keel::f32> samples, keel::f32 sampleRate) noexcept {
-    keel::u64 h = keel::hash_args(samples.size(), sampleRate);
+[[nodiscard]] keel::u64 ComputeSignalFingerprint(
+    keel::ArrayRef<keel::f32> samples,
+    keel::f32 sampleRate,
+    keel::u64 totalFrames,
+    keel::u64 winOffset,
+    keel::ArrayRef<SignalOverviewBucket> extOverview
+) noexcept {
+    keel::u64 h = keel::hash_args(samples.size(), sampleRate, totalFrames, winOffset, extOverview.size());
     if (!samples.empty()) {
         const keel::usize probes = keel::min<keel::usize>(64, samples.size());
         for (keel::usize i = 0; i < probes; ++i) {
             const keel::usize idx = (i * (samples.size() - 1)) / keel::max<keel::usize>(1, probes - 1);
             keel::hash_append(h, samples[idx]);
         }
+    }
+    if (!extOverview.empty()) {
+        keel::hash_append(h, extOverview[0].minVal, extOverview[0].maxVal, extOverview.back().rmsVal);
     }
     return h;
 }
@@ -224,7 +308,7 @@ void Radix2Fft(keel::Array<keel::f32>& re, keel::Array<keel::f32>& im) noexcept 
 }
 
 [[nodiscard]] keel::u32 SanitizeFftSize(keel::u32 requested) noexcept {
-    return keel::as<keel::u32>(keel::bit_ceil(keel::as<keel::u64>(keel::clamp(requested, 256u, 2048u))));
+    return keel::as<keel::u32>(keel::bit_ceil(keel::as<keel::u64>(keel::clamp(requested, 256u, 8192u))));
 }
 
 void BuildFftWindow(keel::u32 n, FftWindowType type, keel::Array<keel::f32>& outWin, keel::f32& outNorm) {
@@ -331,6 +415,7 @@ struct SpectrogramCache {
 
     void EnsureValid(
         keel::ArrayRef<keel::f32> samples,
+        keel::u64 winOffsetFrames,
         keel::u64 fp,
         keel::f32 sampleRate,
         keel::f64 startSec,
@@ -428,6 +513,7 @@ struct SpectrogramCache {
 
             const keel::f64 spanSec = keel::max(1e-6, endSec - startSec);
             const keel::i64 totalSamples = keel::as<keel::i64>(samples.size());
+            const keel::i64 winOffSigned = keel::as<keel::i64>(winOffsetFrames);
             const keel::i64 halfFft = keel::as<keel::i64>(effFft / 2);
             const keel::f32 winNormSq = winNorm * winNorm;
             const keel::i64 hopSamples = keel::max<keel::i64>(
@@ -464,7 +550,7 @@ struct SpectrogramCache {
 
                 const keel::i64 frameStart = centerSample - halfFft;
                 for (keel::u32 k = 0; k < effFft; ++k) {
-                    const keel::i64 sIdx = frameStart + keel::as<keel::i64>(k);
+                    const keel::i64 sIdx = (frameStart + keel::as<keel::i64>(k)) - winOffSigned;
                     const keel::f32 sVal = (sIdx >= 0 && sIdx < totalSamples) ? samples[keel::as<keel::usize>(sIdx)] : 0.0f;
                     re[k] = sVal * winWeights[k];
                     im[k] = 0.0f;
@@ -628,6 +714,8 @@ struct WaveformBitmapCache {
 
     void EnsureValid(
         keel::ArrayRef<keel::f32> samples,
+        keel::u64 winOffsetFrames,
+        keel::u64 totalSignalFrames,
         const WaveformPyramid& pyramid,
         keel::u64 fp,
         keel::f32 sampleRate,
@@ -712,7 +800,8 @@ struct WaveformBitmapCache {
                        (lv == 0.0f) ? zeroLinePx : subGridPx);
         }
 
-        if (samples.empty()) return;
+        const keel::u64 effTotal = (totalSignalFrames > 0u) ? totalSignalFrames : keel::as<keel::u64>(samples.size());
+        if (samples.empty() && pyramid.overview256.empty()) return;
 
         // 3. Pixel-column Mipmap Pyramid envelope (Peak + RMS + Clipping ticks)
         const Color peakRaw = dark ? Color(56, 189, 248, 215) : Color(2, 132, 199, 220);
@@ -728,10 +817,10 @@ struct WaveformBitmapCache {
         for (keel::u32 col = 0; col < w; ++col) {
             const keel::f64 t0 = startSec + (keel::as<keel::f64>(col) / keel::as<keel::f64>(w)) * viewSpan;
             const keel::f64 t1 = startSec + (keel::as<keel::f64>(col + 1) / keel::as<keel::f64>(w)) * viewSpan;
-            const keel::usize s0 = keel::as<keel::usize>(keel::clamp(t0 * sampleRate, 0.0, keel::as<keel::f64>(samples.size() - 1)));
-            const keel::usize s1 = keel::as<keel::usize>(keel::clamp(keel::ceil(t1 * sampleRate), keel::as<keel::f64>(s0 + 1), keel::as<keel::f64>(samples.size())));
+            const keel::u64 g0 = keel::as<keel::u64>(keel::clamp(t0 * sampleRate, 0.0, keel::as<keel::f64>(effTotal > 0u ? effTotal - 1u : 0u)));
+            const keel::u64 g1 = keel::as<keel::u64>(keel::clamp(keel::ceil(t1 * sampleRate), keel::as<keel::f64>(g0 + 1u), keel::as<keel::f64>(keel::max<keel::u64>(1u, effTotal))));
 
-            const PeakBucket pk = pyramid.QueryRange(samples, s0, s1);
+            const PeakBucket pk = pyramid.QueryGlobalRange(samples, winOffsetFrames, effTotal, g0, g1);
             keel::f32 yTop = AmplitudeToNormY(pk.maxVal, gain, reqScale) * hf;
             keel::f32 yBot = AmplitudeToNormY(pk.minVal, gain, reqScale) * hf;
             if (yBot < yTop + 1.0f) {
@@ -896,9 +985,12 @@ struct SignalViewGeometry {
 
     const keel::f32 overviewH = opts.showOverviewBar ? keel::round(26.0f * s) : 0.0f;
     const keel::f32 timeRulerH = opts.showTimeRuler ? keel::round(22.0f * s) : 0.0f;
-    const keel::f32 leftGutterW = (opts.showAmplitudeRuler || opts.showFrequencyRuler) ? keel::round(52.0f * s) : 0.0f;
-    const keel::f32 rightGutterW = opts.showColorbar ? keel::round(42.0f * s) : 0.0f;
-    const keel::f32 splitterH = keel::round(6.0f * s);
+    const bool hasWave = (opts.displayMode != SignalDisplayMode::SpectrogramOnly);
+    const bool hasSpec = (opts.displayMode != SignalDisplayMode::WaveformOnly);
+    const bool needLeftRuler = (hasWave && opts.showAmplitudeRuler) || (hasSpec && opts.showFrequencyRuler);
+    const keel::f32 leftGutterW = needLeftRuler ? keel::round(52.0f * s) : 0.0f;
+    const keel::f32 rightGutterW = (hasSpec && opts.showColorbar) ? keel::round(42.0f * s) : 0.0f;
+    const keel::f32 splitterH = (hasWave && hasSpec) ? keel::round(6.0f * s) : 0.0f;
 
     const keel::f32 plotX = ctrlBox.x + leftGutterW;
     const keel::f32 plotW = keel::max(20.0f, ctrlBox.w - leftGutterW - rightGutterW);
@@ -914,30 +1006,40 @@ struct SignalViewGeometry {
     }
 
     const keel::f32 bodyH = keel::max(20.0f, ctrlBox.Bottom() - curY);
-    const keel::f32 clampedRatio = keel::clamp(splitRatio, 0.0f, 1.0f);
-    const keel::f32 usableH = keel::max(0.0f, bodyH - splitterH);
-    const keel::f32 topH = keel::round(usableH * clampedRatio);
-    const keel::f32 botH = keel::max(0.0f, usableH - topH);
-
-    g.topPanelRect = Rect(ctrlBox.x, curY, ctrlBox.w, topH);
-    g.splitterRect = Rect(ctrlBox.x, curY + topH, ctrlBox.w, splitterH);
-    g.bottomPanelRect = Rect(ctrlBox.x, curY + topH + splitterH, ctrlBox.w, botH);
-
-    const Rect topPlot(plotX, g.topPanelRect.y, plotW, g.topPanelRect.h);
-    const Rect topRuler(ctrlBox.x, g.topPanelRect.y, leftGutterW, g.topPanelRect.h);
-    const Rect botPlot(plotX, g.bottomPanelRect.y, plotW, g.bottomPanelRect.h);
-    const Rect botRuler(ctrlBox.x, g.bottomPanelRect.y, leftGutterW, g.bottomPanelRect.h);
-
-    if (opts.panelOrder == SignalPanelOrder::WaveformTop) {
-        g.wavePlotRect = topPlot;
-        g.waveRulerRect = topRuler;
-        g.specPlotRect = botPlot;
-        g.specRulerRect = botRuler;
+    if (opts.displayMode == SignalDisplayMode::SpectrogramOnly) {
+        g.topPanelRect = Rect(ctrlBox.x, curY, ctrlBox.w, bodyH);
+        g.specPlotRect = Rect(plotX, curY, plotW, bodyH);
+        g.specRulerRect = Rect(ctrlBox.x, curY, leftGutterW, bodyH);
+    } else if (opts.displayMode == SignalDisplayMode::WaveformOnly) {
+        g.topPanelRect = Rect(ctrlBox.x, curY, ctrlBox.w, bodyH);
+        g.wavePlotRect = Rect(plotX, curY, plotW, bodyH);
+        g.waveRulerRect = Rect(ctrlBox.x, curY, leftGutterW, bodyH);
     } else {
-        g.specPlotRect = topPlot;
-        g.specRulerRect = topRuler;
-        g.wavePlotRect = botPlot;
-        g.waveRulerRect = botRuler;
+        const keel::f32 clampedRatio = keel::clamp(splitRatio, 0.0f, 1.0f);
+        const keel::f32 usableH = keel::max(0.0f, bodyH - splitterH);
+        const keel::f32 topH = keel::round(usableH * clampedRatio);
+        const keel::f32 botH = keel::max(0.0f, usableH - topH);
+
+        g.topPanelRect = Rect(ctrlBox.x, curY, ctrlBox.w, topH);
+        g.splitterRect = Rect(ctrlBox.x, curY + topH, ctrlBox.w, splitterH);
+        g.bottomPanelRect = Rect(ctrlBox.x, curY + topH + splitterH, ctrlBox.w, botH);
+
+        const Rect topPlot(plotX, g.topPanelRect.y, plotW, g.topPanelRect.h);
+        const Rect topRuler(ctrlBox.x, g.topPanelRect.y, leftGutterW, g.topPanelRect.h);
+        const Rect botPlot(plotX, g.bottomPanelRect.y, plotW, g.bottomPanelRect.h);
+        const Rect botRuler(ctrlBox.x, g.bottomPanelRect.y, leftGutterW, g.bottomPanelRect.h);
+
+        if (opts.panelOrder == SignalPanelOrder::WaveformTop) {
+            g.wavePlotRect = topPlot;
+            g.waveRulerRect = topRuler;
+            g.specPlotRect = botPlot;
+            g.specRulerRect = botRuler;
+        } else {
+            g.specPlotRect = topPlot;
+            g.specRulerRect = topRuler;
+            g.wavePlotRect = botPlot;
+            g.waveRulerRect = botRuler;
+        }
     }
 
     if (rightGutterW > 0.0f) {
@@ -1045,14 +1147,22 @@ SignalViewResponse SignalView::Run(
 
     const keel::f32 sampleRate = keel::max(1.0f, opts.sampleRate);
     const keel::f32 nyquistHz = 0.5f * sampleRate;
-    const keel::f64 totalDurationSec = !samples.empty()
-        ? (keel::as<keel::f64>(samples.size()) / keel::as<keel::f64>(sampleRate))
+    const keel::u64 totalFrames = (opts.totalSignalFrames > 0u)
+        ? opts.totalSignalFrames
+        : keel::as<keel::u64>(samples.size());
+    const keel::u64 winOffsetFrames = opts.sampleWindowOffsetFrames;
+    const keel::f64 totalDurationSec = (totalFrames > 0u)
+        ? (keel::as<keel::f64>(totalFrames) / keel::as<keel::f64>(sampleRate))
         : 1.0;
 
-    const keel::u64 fp = ComputeSignalFingerprint(samples, sampleRate);
+    const keel::u64 fp = ComputeSignalFingerprint(samples, sampleRate, totalFrames, winOffsetFrames, opts.externalOverview);
+    const keel::u64 totalIdentFp = keel::hash_args(sampleRate, totalFrames);
     if (!st.initialized || st.lastSignalFp != fp) {
-        st.pyramid.Build(samples, fp);
-        if (!st.initialized || st.lastSignalFp != fp) {
+        const bool sameRecording = st.initialized && (st.pyramid.sampleCount > 0u || !st.pyramid.overview256.empty()) &&
+            (st.viewEndSec <= totalDurationSec + 1e-4) && (opts.totalSignalFrames > 0u);
+        st.pyramid.Build(samples, fp, opts.externalOverview);
+        if (!st.initialized || (!sameRecording && st.lastSignalFp != fp)) {
+            keel::discard(totalIdentFp);
             st.viewStartSec = 0.0;
             st.viewEndSec = totalDurationSec;
             st.viewMinFreqHz = (opts.frequencyScale == FrequencyScale::Logarithmic) ? kMinLogFreqHz : 0.0f;
@@ -1074,8 +1184,6 @@ SignalViewResponse SignalView::Run(
     // Synchronize external bindings (before input processing)
     if (opts.splitRatioBinding && st.dragMode != DragMode::Splitter) {
         st.splitRatio = keel::clamp(*opts.splitRatioBinding, 0.0f, 1.0f);
-    } else if (!opts.splitRatioBinding && st.dragMode != DragMode::Splitter && keel::abs(opts.splitRatio - 0.46f) > 1e-4f) {
-        // Respect option changes when no pointer binding is used
     }
     if (opts.waveformGainBinding && st.dragMode != DragMode::AmplitudeGain) {
         st.waveformGain = keel::clamp(*opts.waveformGainBinding, 0.1f, 64.0f);
@@ -1086,8 +1194,17 @@ SignalViewResponse SignalView::Run(
     if (opts.selection && st.dragMode == DragMode::None) {
         st.selection = *opts.selection;
     }
-    if (opts.markers && st.dragMode != DragMode::MarkerMove) {
-        st.markers = opts.markers->clone();
+    if (opts.viewStartSecBinding && st.dragMode == DragMode::None) {
+        st.viewStartSec = keel::clamp(*opts.viewStartSecBinding, 0.0, totalDurationSec);
+    }
+    if (opts.viewEndSecBinding && st.dragMode == DragMode::None) {
+        st.viewEndSec = keel::clamp(*opts.viewEndSecBinding, st.viewStartSec + 1e-5, totalDurationSec);
+    }
+    if (opts.viewMinFreqHzBinding && st.dragMode == DragMode::None) {
+        st.viewMinFreqHz = *opts.viewMinFreqHzBinding;
+    }
+    if (opts.viewMaxFreqHzBinding && st.dragMode == DragMode::None) {
+        st.viewMaxFreqHz = *opts.viewMaxFreqHzBinding;
     }
 
     // Apply programmatic camera requests
@@ -1135,7 +1252,9 @@ SignalViewResponse SignalView::Run(
     const bool middleDown = false;
     const KeyModifiers mods = ctx.GetKeyModifiers();
 
-    auto& markerList = opts.markers ? *opts.markers : st.markers;
+    const keel::ListSink<SignalMarker> markerList = opts.markers
+        ? opts.markers
+        : keel::ListSink<SignalMarker>(st.markers);
 
     // Hit-test cue markers on time ruler
     keel::i32 hoveredMarker = -1;
@@ -1298,7 +1417,7 @@ SignalViewResponse SignalView::Run(
 
                 if (isDoubleClick && opts.allowMarkerEditing) {
                     if (hoveredMarker >= 0 && keel::as<keel::usize>(hoveredMarker) < markerList.size()) {
-                        markerList.remove_at(keel::as<keel::usize>(hoveredMarker));
+                        markerList.erase_at(keel::as<keel::usize>(hoveredMarker));
                     } else {
                         char lbl[32]{};
                         const keel::StringRef lblRef = keel::format_buf(lbl, "M%zu", markerList.size() + 1);
@@ -1629,31 +1748,43 @@ SignalViewResponse SignalView::Run(
         }
     }
 
+    // Write back two-way camera bindings whenever interactive camera changed
+    if (res.changed || opts.requestResetView || opts.requestViewStartSec.has_value() ||
+        opts.requestViewEndSec.has_value() || opts.requestFreqRangeHz.has_value()) {
+        opts.viewStartSecBinding.set(st.viewStartSec);
+        opts.viewEndSecBinding.set(st.viewEndSec);
+        opts.viewMinFreqHzBinding.set(st.viewMinFreqHz);
+        opts.viewMaxFreqHzBinding.set(st.viewMaxFreqHz);
+    }
+
     // Ensure spectrogram cache is updated for current view parameters
     const keel::f32 effectiveDbFloor = st.hasDbFloorOverride ? st.dbFloorOverride : opts.dbFloor;
     const bool gpuShadersActive = (canvas && canvas->SupportsGpuShaders());
-    st.specCache.EnsureValid(
-        samples,
-        fp,
-        sampleRate,
-        st.viewStartSec,
-        st.viewEndSec,
-        st.viewMinFreqHz,
-        st.viewMaxFreqHz,
-        opts.fftSize,
-        opts.fftWindow,
-        opts.frequencyScale,
-        opts.colormap,
-        effectiveDbFloor,
-        opts.dbCeil,
-        gpuShadersActive
-    );
+    if (opts.displayMode != SignalDisplayMode::WaveformOnly) {
+        st.specCache.EnsureValid(
+            samples,
+            winOffsetFrames,
+            fp,
+            sampleRate,
+            st.viewStartSec,
+            st.viewEndSec,
+            st.viewMinFreqHz,
+            st.viewMaxFreqHz,
+            opts.fftSize,
+            opts.fftWindow,
+            opts.frequencyScale,
+            opts.colormap,
+            effectiveDbFloor,
+            opts.dbCeil,
+            gpuShadersActive
+        );
+    }
 
     // Populate live response telemetry
     res.viewStartSec = st.viewStartSec;
     res.viewEndSec = st.viewEndSec;
     res.totalDurationSec = totalDurationSec;
-    res.totalSamples = samples.size();
+    res.totalSamples = keel::as<keel::usize>(totalFrames);
     res.splitRatio = st.splitRatio;
     res.waveformGain = st.waveformGain;
     res.viewMinFreqHz = st.viewMinFreqHz;
@@ -1661,10 +1792,10 @@ SignalViewResponse SignalView::Run(
     res.playheadSec = st.playheadSec;
     res.selection = st.selection;
 
-    if (st.selection.active && !samples.empty()) {
-        const keel::usize s0 = keel::as<keel::usize>(keel::clamp(st.selection.MinTimeSec() * sampleRate, 0.0, keel::as<keel::f64>(samples.size() - 1)));
-        const keel::usize s1 = keel::as<keel::usize>(keel::clamp(st.selection.MaxTimeSec() * sampleRate, keel::as<keel::f64>(s0 + 1), keel::as<keel::f64>(samples.size())));
-        const PeakBucket pb = st.pyramid.QueryRange(samples, s0, s1);
+    if (st.selection.active && totalFrames > 0u) {
+        const keel::u64 g0 = keel::as<keel::u64>(keel::clamp(st.selection.MinTimeSec() * sampleRate, 0.0, keel::as<keel::f64>(totalFrames - 1u)));
+        const keel::u64 g1 = keel::as<keel::u64>(keel::clamp(st.selection.MaxTimeSec() * sampleRate, keel::as<keel::f64>(g0 + 1u), keel::as<keel::f64>(totalFrames)));
+        const PeakBucket pb = st.pyramid.QueryGlobalRange(samples, winOffsetFrames, totalFrames, g0, g1);
         const keel::f32 peakAbs = keel::max(keel::abs(pb.minVal), keel::abs(pb.maxVal));
         res.selectionPeakDbFs = 20.0f * keel::log10(keel::max(1e-6f, peakAbs));
         res.selectionRmsDbFs = 20.0f * keel::log10(keel::max(1e-6f, pb.rmsVal));
@@ -1680,12 +1811,17 @@ SignalViewResponse SignalView::Run(
         const Rect activePlot = inSpec ? geom.specPlotRect : geom.wavePlotRect;
         const keel::f32 normX = keel::clamp((mouse.x - activePlot.x) / keel::max(1.0f, activePlot.w), 0.0f, 1.0f);
         res.cursorTimeSec = st.viewStartSec + keel::as<keel::f64>(normX) * (st.viewEndSec - st.viewStartSec);
-        if (!samples.empty()) {
-            res.cursorSampleIndex = keel::min(
-                samples.size() - 1,
-                keel::as<keel::usize>(keel::round_u64(res.cursorTimeSec * keel::as<keel::f64>(sampleRate)))
+        if (totalFrames > 0u) {
+            const keel::u64 gIdx = keel::min(
+                totalFrames - 1u,
+                keel::round_u64(res.cursorTimeSec * keel::as<keel::f64>(sampleRate))
             );
-            res.cursorAmplitude = samples[res.cursorSampleIndex];
+            res.cursorSampleIndex = keel::as<keel::usize>(gIdx);
+            if (!samples.empty() && gIdx >= winOffsetFrames && (gIdx - winOffsetFrames) < samples.size()) {
+                res.cursorAmplitude = samples[keel::as<keel::usize>(gIdx - winOffsetFrames)];
+            } else {
+                res.cursorAmplitude = 0.0f;
+            }
             res.cursorDbFs = 20.0f * keel::log10(keel::max(1e-6f, keel::abs(res.cursorAmplitude)));
         }
         if (inSpec) {
@@ -1708,6 +1844,7 @@ SignalViewResponse SignalView::Run(
     payload->samples = samples;
     payload->opts = opts;
     payload->opts.tooltip = ctx.AllocText(opts.tooltip);
+    payload->opts.channelLabel = ctx.AllocText(opts.channelLabel);
     payload->state = &st;
     payload->mousePos = mouse;
     payload->isHovered = baseRes.hovered;
@@ -1727,7 +1864,9 @@ SignalViewResponse SignalView::Run(
 
     node->visualHash = keel::hash_args(
         fp,
+        keel::as<keel::u8>(opts.displayMode),
         keel::as<keel::u8>(opts.panelOrder),
+        payload->opts.channelLabel.text,
         keel::as<keel::u8>(opts.amplitudeScale),
         keel::as<keel::u8>(opts.frequencyScale),
         keel::as<keel::u8>(opts.colormap),
@@ -1803,12 +1942,16 @@ SignalViewResponse SignalView::Run(
 
         const SignalViewGeometry g = ComputeSignalGeometry(box, o, s.splitRatio);
         const keel::f32 sampleRate = keel::max(1.0f, o.sampleRate);
-        const keel::f64 totalDur = !p->samples.empty()
-            ? (keel::as<keel::f64>(p->samples.size()) / keel::as<keel::f64>(sampleRate))
+        const keel::u64 totalFrames = (o.totalSignalFrames > 0u)
+            ? o.totalSignalFrames
+            : keel::as<keel::u64>(p->samples.size());
+        const keel::u64 winOffsetFrames = o.sampleWindowOffsetFrames;
+        const keel::f64 totalDur = (totalFrames > 0u)
+            ? (keel::as<keel::f64>(totalFrames) / keel::as<keel::f64>(sampleRate))
             : 1.0;
         const keel::f64 viewSpan = keel::max(1e-6, s.viewEndSec - s.viewStartSec);
         const keel::f32 smallFs = th.GetFontSize(TextRole::LabelSmall);
-        const auto& markers = o.markers ? *o.markers : s.markers;
+        const keel::ArrayRef<SignalMarker> markers = o.markers ? o.markers.as_ref() : s.markers.as_ref();
         const keel::f32 effFloor = s.hasDbFloorOverride ? s.dbFloorOverride : o.dbFloor;
 
         keel::u64 markerFp = keel::hash_args(markers.size());
@@ -1827,6 +1970,7 @@ SignalViewResponse SignalView::Run(
             isDark,
             th.palette.accent.ToUint32(),
             c.SupportsGpuShaders(),
+            keel::as<keel::u8>(o.displayMode),
             keel::as<keel::u8>(o.panelOrder),
             keel::as<keel::u8>(o.amplitudeScale),
             keel::as<keel::u8>(o.frequencyScale),
@@ -2057,12 +2201,13 @@ void main() {
 
                     const Color peakCol = isDark ? Color(56, 189, 248, 215) : Color(2, 132, 199, 220);
                     const Color rmsCol  = isDark ? Color(14, 165, 233, 255) : Color(3, 105, 161, 255);
+                    const keel::i64 winOffSigned = keel::as<keel::i64>(winOffsetFrames);
                     const keel::i64 idxStart = keel::max<keel::i64>(
-                        0,
+                        winOffSigned,
                         keel::floor_i64(s.viewStartSec * sampleRate) - 1
                     );
                     const keel::i64 idxEnd = keel::min<keel::i64>(
-                        keel::as<keel::i64>(p->samples.size()) - 1,
+                        winOffSigned + keel::as<keel::i64>(p->samples.size()) - 1,
                         keel::ceil_i64(s.viewEndSec * sampleRate) + 1
                     );
                     Vec2 prevPt{};
@@ -2070,7 +2215,7 @@ void main() {
                     for (keel::i64 idx = idxStart; idx <= idxEnd; ++idx) {
                         const keel::f64 tSec = keel::as<keel::f64>(idx) / keel::as<keel::f64>(sampleRate);
                         const keel::f32 sx = wp.x + keel::as<keel::f32>((tSec - s.viewStartSec) / viewSpan) * wp.w;
-                        const keel::f32 sy = wp.y + AmplitudeToNormY(p->samples[keel::as<keel::usize>(idx)], s.waveformGain, o.amplitudeScale) * wp.h;
+                        const keel::f32 sy = wp.y + AmplitudeToNormY(p->samples[keel::as<keel::usize>(idx - winOffSigned)], s.waveformGain, o.amplitudeScale) * wp.h;
                         if (hasPrev) {
                             sink.DrawLine(prevPt, {sx, sy}, rmsCol, 1.5f);
                         }
@@ -2101,7 +2246,7 @@ void main() {
                         const keel::f32 gy = wp.y + (0.5f - 0.5f * lv) * wp.h;
                         sink.DrawRect(Rect(wp.x, gy, wp.w, 1.0f), (lv == 0.0f) ? zeroLineOpaque : subGridOpaque);
                     }
-                    if (!p->samples.empty()) {
+                    if ((!p->samples.empty() || !s.pyramid.overview256.empty()) && totalFrames > 0u) {
                         const Color peakCol = BlendColorOverOpaque(waveBgCol, isDark ? Color(56, 189, 248, 215) : Color(2, 132, 199, 220));
                         const Color rmsCol  = isDark ? Color(14, 165, 233, 255) : Color(3, 105, 161, 255);
                         const Color clipCol = Color(239, 68, 68, 255);
@@ -2112,9 +2257,9 @@ void main() {
                         for (keel::u32 col = 0; col < numCols; ++col) {
                             const keel::f64 t0 = s.viewStartSec + (keel::as<keel::f64>(col) / keel::as<keel::f64>(numCols)) * viewSpan;
                             const keel::f64 t1 = s.viewStartSec + (keel::as<keel::f64>(col + 1u) / keel::as<keel::f64>(numCols)) * viewSpan;
-                            const keel::usize s0 = keel::as<keel::usize>(keel::clamp(t0 * sampleRate, 0.0, keel::as<keel::f64>(p->samples.size() - 1)));
-                            const keel::usize s1 = keel::as<keel::usize>(keel::clamp(keel::ceil(t1 * sampleRate), keel::as<keel::f64>(s0 + 1), keel::as<keel::f64>(p->samples.size())));
-                            const PeakBucket pk = s.pyramid.QueryRange(p->samples, s0, s1);
+                            const keel::u64 g0 = keel::as<keel::u64>(keel::clamp(t0 * sampleRate, 0.0, keel::as<keel::f64>(totalFrames - 1u)));
+                            const keel::u64 g1 = keel::as<keel::u64>(keel::clamp(keel::ceil(t1 * sampleRate), keel::as<keel::f64>(g0 + 1u), keel::as<keel::f64>(totalFrames)));
+                            const PeakBucket pk = s.pyramid.QueryGlobalRange(p->samples, winOffsetFrames, totalFrames, g0, g1);
                             const keel::f32 cx = wp.x + keel::as<keel::f32>(col) * colW;
                             const keel::f32 cw = keel::max(1.0f, colW);
                             keel::f32 yTop = wp.y + AmplitudeToNormY(pk.maxVal, s.waveformGain, o.amplitudeScale) * wp.h;
@@ -2147,6 +2292,8 @@ void main() {
                     const keel::u32 wpH = keel::max(1u, keel::round_u32(wp.h));
                     s.waveCache.EnsureValid(
                         p->samples,
+                        winOffsetFrames,
+                        totalFrames,
                         s.pyramid,
                         s.lastSignalFp,
                         sampleRate,
@@ -2484,6 +2631,21 @@ void main() {
             }
         }
 
+        // 5b. Corner Channel Pill Badge (when channelLabel is provided)
+        if (!o.channelLabel.empty()) {
+            const Rect badgePlot = (g.wavePlotRect.w > 0.0f && g.wavePlotRect.h > 2.0f)
+                ? g.wavePlotRect
+                : g.specPlotRect;
+            if (badgePlot.w > 40.0f && badgePlot.h > 20.0f) {
+                const keel::f32 pillFs = smallFs * 0.86f;
+                const keel::f32 pillW = c.MeasureText(o.channelLabel.text, pillFs).x + 14.0f * scale;
+                const keel::f32 pillH = 19.0f * scale;
+                const Rect pillRect(badgePlot.x + 8.0f * scale, badgePlot.y + 6.0f * scale, pillW, pillH);
+                c.DrawRoundRect(pillRect, 4.0f * scale, Color(15, 23, 42, 215), Color(71, 85, 105, 200), 1.0f);
+                c.DrawTextBox(o.channelLabel.text, pillRect, pillFs, Color(226, 232, 240, 255), 0.5f, 0.5f);
+            }
+        }
+
         // 6. Synchronized Crosshair & Live Telemetry HUD
         if (o.showCrosshair && p->isHovered) {
             const bool inWave = g.wavePlotRect.w > 0.0f && g.wavePlotRect.h > 0.0f && g.wavePlotRect.Contains(p->mousePos);
@@ -2502,10 +2664,14 @@ void main() {
 
                 const keel::f32 normX = keel::clamp((p->mousePos.x - activePlot.x) / keel::max(1.0f, activePlot.w), 0.0f, 1.0f);
                 const keel::f64 curT = s.viewStartSec + keel::as<keel::f64>(normX) * viewSpan;
-                const keel::usize sampleIdx = !p->samples.empty()
-                    ? keel::min(p->samples.size() - 1, keel::as<keel::usize>(keel::round_u64(curT * sampleRate)))
-                    : 0;
-                const keel::f32 amp = !p->samples.empty() ? p->samples[sampleIdx] : 0.0f;
+                const keel::u64 gSampleIdx = (totalFrames > 0u)
+                    ? keel::min(totalFrames - 1u, keel::round_u64(curT * sampleRate))
+                    : 0u;
+                const keel::usize sampleIdx = keel::as<keel::usize>(gSampleIdx);
+                const keel::f32 amp = (!p->samples.empty() && gSampleIdx >= winOffsetFrames &&
+                                       (gSampleIdx - winOffsetFrames) < p->samples.size())
+                    ? p->samples[keel::as<keel::usize>(gSampleIdx - winOffsetFrames)]
+                    : 0.0f;
                 const keel::f32 ampDb = 20.0f * keel::log10(keel::max(1e-6f, keel::abs(amp)));
 
                 char hudBuf[192]{};

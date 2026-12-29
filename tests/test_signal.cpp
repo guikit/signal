@@ -93,11 +93,11 @@ void TestSignalViewWidgetWorkflow() {
                 .colormap = Colormap::Inferno,
                 .fftWindow = FftWindowType::Hann,
                 .fftSize = 512,
-                .splitRatioBinding = &splitRatio,
-                .waveformGainBinding = &waveformGain,
-                .playheadTimeSec = &playheadSec,
-                .selection = &selection,
-                .markers = &markers,
+                .splitRatioBinding = splitRatio,
+                .waveformGainBinding = waveformGain,
+                .playheadTimeSec = playheadSec,
+                .selection = selection,
+                .markers = markers,
                 .height = SizeMode::Stretch
             });
         }
@@ -212,10 +212,10 @@ void TestSonarViewWidgetWorkflow() {
                 .startBearingDeg = 320.0f,
                 .endBearingDeg = 40.0f
             },
-            .selectedTargetId = &selectedId,
-            .eblBearingDeg = &eblBrg,
-            .vrmRangeMeters = &vrmRng,
-            .viewRangeZoom = &rangeZoom,
+            .selectedTargetId = selectedId,
+            .eblBearingDeg = eblBrg,
+            .vrmRangeMeters = vrmRng,
+            .viewRangeZoom = rangeZoom,
             .height = SizeMode::Stretch
         });
         ui.EndFrame(canvas);
@@ -512,7 +512,7 @@ void TestWaterfallViewWidgetAndGpuRingBuffer() {
                 .showThresholdGate = true,
                 .showPeakMarkers = true,
                 .showHarmonicComb = true,
-                .harmonicFundamentalX = &f0,
+                .harmonicFundamentalX = f0,
                 .height = 250.0f
             });
 
@@ -749,11 +749,11 @@ static void TestSignalViewGpuRetainedLayerAndIncrementalStft() {
             const keel::u32 ph = keel::max(1u, keel::round_u32(sz.y * scale));
             return f->w == pw && f->h == ph;
         }
-        [[nodiscard]] bool IsCachedLayerValidScaled(keel::u64 k, keel::u64 h, keel::u32* outW, keel::u32* outH) const noexcept override {
+        [[nodiscard]] bool IsCachedLayerValidScaled(keel::u64 k, keel::u64 h, keel::ValueSink<keel::u32> outW, keel::ValueSink<keel::u32> outH) const noexcept override {
             const auto* f = layers.get(k);
             if (!f || f->hash != h) return false;
-            if (outW) *outW = f->w;
-            if (outH) *outH = f->h;
+            outW.set(f->w);
+            outH.set(f->h);
             return true;
         }
         [[nodiscard]] bool DrawCachedLayer(keel::u64 k, keel::u64 h, Rect dest) override {
@@ -800,7 +800,7 @@ static void TestSignalViewGpuRetainedLayerAndIncrementalStft() {
         SignalViewResponse resp = signal::SignalView(ui, samples, {
             .sampleRate = sr,
             .fftSize = 512u,
-            .playheadTimeSec = &playhead,
+            .playheadTimeSec = playhead,
             .width = SizeMode::Stretch,
             .height = SizeMode::Stretch
         });
@@ -834,7 +834,7 @@ static void TestSignalViewGpuRetainedLayerAndIncrementalStft() {
             SignalViewResponse r = signal::SignalView(pUi, samples, {
                 .sampleRate = sr,
                 .fftSize = 512u,
-                .playheadTimeSec = &ph,
+                .playheadTimeSec = ph,
                 .requestViewStartSec = s0,
                 .requestViewEndSec = s1,
                 .width = SizeMode::Stretch,
@@ -861,7 +861,7 @@ static void TestSignalViewGpuRetainedLayerAndIncrementalStft() {
             SignalViewResponse r = signal::SignalView(cUi, samples, {
                 .sampleRate = sr,
                 .fftSize = 512u,
-                .playheadTimeSec = &ph,
+                .playheadTimeSec = ph,
                 .requestViewStartSec = s0,
                 .requestViewEndSec = s1,
                 .width = SizeMode::Stretch,
@@ -888,7 +888,7 @@ static void TestSignalViewGpuRetainedLayerAndIncrementalStft() {
                 .sampleRate = sr,
                 .fftSize = 512u,
                 .showCrosshair = false,
-                .playheadTimeSec = &ph2,
+                .playheadTimeSec = ph2,
                 .width = SizeMode::Stretch,
                 .height = SizeMode::Stretch
             }));
@@ -919,7 +919,7 @@ static void TestSignalViewGpuRetainedLayerAndIncrementalStft() {
                 keel::discard(signal::SignalView(ui3, samples, {
                     .sampleRate = sr,
                     .fftSize = 512u,
-                    .playheadTimeSec = &ph3,
+                    .playheadTimeSec = ph3,
                     .width = SizeMode::Stretch,
                     .height = SizeMode::Stretch
                 }));
@@ -938,6 +938,118 @@ static void TestSignalViewGpuRetainedLayerAndIncrementalStft() {
     keel::println("  [PASS] TestSignalViewGpuRetainedLayerAndIncrementalStft completed");
 }
 
+void TestSignalViewMultiChannelBindingsAndVirtualWindow() {
+    using namespace guikit;
+
+    Context ui;
+    TestCanvas canvas;
+    const keel::u32 width = 960u;
+    const keel::u32 height = 600u;
+    keel::Array<keel::u32> pixels(width * height);
+    canvas.SetTarget(pixels.data(), width, height, width);
+
+    // Simulate a 60.0-second 48 kHz stereo signal (2,880,000 total frames) where only
+    // a 2.0-second virtual window [20.0s .. 22.0s] (96,000 frames) is resident in RAM!
+    const keel::f32 sr = 48000.0f;
+    const keel::u64 totalFrames = 2880000ULL;
+    const keel::u64 winOffset = 960000ULL; // 20.0s
+    const keel::usize winLen = 96000u;     // 2.0s
+    keel::Array<keel::f32> chL(winLen, 0.0f);
+    keel::Array<keel::f32> chR(winLen, 0.0f);
+    for (keel::usize i = 0u; i < winLen; ++i) {
+        const keel::f32 t = keel::as<keel::f32>(winOffset + i) / sr;
+        chL[i] = 0.7f * keel::sin(keel::kTauF * 1000.0f * t);
+        chR[i] = 0.5f * keel::sin(keel::kTauF * 4000.0f * t);
+    }
+
+    keel::Array<SignalOverviewBucket> overview(128u);
+    for (keel::usize b = 0u; b < overview.size(); ++b) {
+        overview[b] = SignalOverviewBucket{.minVal = -0.7f, .maxVal = 0.7f, .rmsVal = 0.49f};
+    }
+
+    keel::f64 sharedT0 = 20.0;
+    keel::f64 sharedT1 = 22.0;
+    keel::f32 sharedF0 = 0.0f;
+    keel::f32 sharedF1 = 24000.0f;
+    keel::f64 sharedPlayhead = 21.0;
+    SignalSelection sharedSel{};
+    SignalViewResponse respL{};
+    SignalViewResponse respR{};
+
+    auto renderStereo = [&](SignalDisplayMode mode) {
+        ui.BeginFrame({keel::as<keel::f32>(width), keel::as<keel::f32>(height)});
+        if (auto col = guikit::Column(ui, {.gap = 6.0f, .width = SizeMode::Stretch, .height = SizeMode::Stretch})) {
+            ui.PushId(0);
+            respL = guikit::signal::SignalView(ui, chL, {
+                .sampleRate = sr,
+                .displayMode = mode,
+                .fftSize = 4096u,
+                .showOverviewBar = true,
+                .showTimeRuler = true,
+                .channelLabel = "Ch 1 (L)",
+                .playheadTimeSec = sharedPlayhead,
+                .selection = sharedSel,
+                .viewStartSecBinding = sharedT0,
+                .viewEndSecBinding = sharedT1,
+                .viewMinFreqHzBinding = sharedF0,
+                .viewMaxFreqHzBinding = sharedF1,
+                .totalSignalFrames = totalFrames,
+                .sampleWindowOffsetFrames = winOffset,
+                .externalOverview = overview.as_ref(),
+                .height = SizeMode::Stretch
+            });
+            ui.PopId();
+
+            ui.PushId(1);
+            respR = guikit::signal::SignalView(ui, chR, {
+                .sampleRate = sr,
+                .displayMode = mode,
+                .fftSize = 4096u,
+                .showOverviewBar = false,
+                .showTimeRuler = false,
+                .channelLabel = "Ch 2 (R)",
+                .playheadTimeSec = sharedPlayhead,
+                .selection = sharedSel,
+                .viewStartSecBinding = sharedT0,
+                .viewEndSecBinding = sharedT1,
+                .viewMinFreqHzBinding = sharedF0,
+                .viewMaxFreqHzBinding = sharedF1,
+                .totalSignalFrames = totalFrames,
+                .sampleWindowOffsetFrames = winOffset,
+                .externalOverview = overview.as_ref(),
+                .height = SizeMode::Stretch
+            });
+            ui.PopId();
+        }
+        ui.EndFrame(canvas);
+    };
+
+    renderStereo(SignalDisplayMode::SpectrogramOnly);
+    renderStereo(SignalDisplayMode::SpectrogramOnly);
+
+    CHECK(respL.totalSamples == keel::as<keel::usize>(totalFrames));
+    CHECK_NEAR(keel::as<keel::f32>(respL.totalDurationSec), 60.0f, 0.01f);
+    CHECK_NEAR(keel::as<keel::f32>(respL.viewStartSec), 20.0f, 0.01f);
+    CHECK_NEAR(keel::as<keel::f32>(respR.viewStartSec), 20.0f, 0.01f);
+
+    // Wheel zoom on Ch 1 (L) must synchronously update sharedT0/sharedT1 and Ch 2 (R)!
+    ui.OnMouseMove({respL.rect.x + respL.rect.w * 0.5f, respL.rect.y + respL.rect.h * 0.5f});
+    ui.OnMouseWheel(0.0f, 2.0f);
+    renderStereo(SignalDisplayMode::SpectrogramOnly);
+    renderStereo(SignalDisplayMode::SpectrogramOnly);
+
+    CHECK((sharedT1 - sharedT0) < 1.9);
+    CHECK_NEAR(keel::as<keel::f32>(respL.viewStartSec), keel::as<keel::f32>(respR.viewStartSec), 1e-4f);
+    CHECK_NEAR(keel::as<keel::f32>(respL.viewEndSec), keel::as<keel::f32>(respR.viewEndSec), 1e-4f);
+
+    // Also verify WaveformOnly mode renders cleanly
+    renderStereo(SignalDisplayMode::WaveformOnly);
+    CHECK(respL.rect.h > 100.0f);
+    CHECK(respR.rect.h > 100.0f);
+
+    keel::println("  [PASS] TestSignalViewMultiChannelBindingsAndVirtualWindow completed");
+}
+
 int main() {
     keel::println("[RUN] Testing GuiKit Signal module...");
     TestSignalViewWidgetWorkflow();
@@ -946,6 +1058,7 @@ int main() {
     TestWaterfallViewWidgetAndGpuRingBuffer();
     TestPartiallyClippedGpuScenesAboveBottomPanel();
     TestSignalViewGpuRetainedLayerAndIncrementalStft();
+    TestSignalViewMultiChannelBindingsAndVirtualWindow();
     if (g_failures == 0) {
         keel::println("[PASS] All GuiKit Signal tests passed successfully!");
         return 0;
